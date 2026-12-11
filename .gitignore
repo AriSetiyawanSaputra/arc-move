@@ -1,0 +1,42 @@
+# Built application files
+*.apk
+*.aar
+*.ap_
+*.aab
+*.dex
+*.class
+
+# Generated & Build files
+bin/
+gen/
+out/
+release/
+.gradle/
+.kotlin/
+build/
+app/build/
+
+# Local & IDE configuration
+local.properties
+*.iml
+.idea/
+!.idea/codeStyles/
+
+# Keystore & Signing
+*.jks
+*.keystore
+
+# Native & System files
+.externalNativeBuild/
+.cxx/
+.DS_Store
+Thumbs.db
+captures/
+
+# Log & Local Docs
+*.log
+*.txt
+arcmove_logcat.txt
+AGENTS.md
+PRD.md
+TASKS.md

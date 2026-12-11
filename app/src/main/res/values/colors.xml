@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="black">#FF000000</color>
+    <color name="white">#FFFFFFFF</color>
+
+    <!-- ArcMove Dark Tactical Palette (PRD.md) -->
+    <color name="arc_bg_dark">#FF0F172A</color>
+    <color name="arc_surface">#FF1E293B</color>
+    <color name="arc_surface_elevated">#FF263449</color>
+    <color name="arc_border">#FF334155</color>
+    <color name="arc_border_subtle">#FF1E293B</color>
+
+    <color name="arc_text_primary">#FFF8FAFC</color>
+    <color name="arc_text_secondary">#FF94A3B8</color>
+
+    <color name="arc_cyan">#FF00D2FF</color>
+    <color name="arc_cyan_tint">#2200D2FF</color>
+    <color name="arc_gold">#FFFFD000</color>
+    <color name="arc_gold_tint">#22FFD000</color>
+    <color name="arc_coral">#FFFF5E5E</color>
+    <color name="arc_coral_tint">#22FF5E5E</color>
+
+    <color name="arc_emerald">#FF10B981</color>
+    <color name="arc_emerald_tint">#2210B981</color>
+    <color name="arc_amber">#FFF59E0B</color>
+    <color name="arc_amber_tint">#22F59E0B</color>
+    <color name="arc_inactive_ring">#FF64748B</color>
+</resources>

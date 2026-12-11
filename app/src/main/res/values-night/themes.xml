@@ -1,0 +1,13 @@
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <style name="Base.Theme.ArcMove" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">@color/arc_cyan</item>
+        <item name="colorOnPrimary">@color/arc_bg_dark</item>
+        <item name="colorSecondary">@color/arc_emerald</item>
+        <item name="colorSurface">@color/arc_surface</item>
+        <item name="colorOnSurface">@color/arc_text_primary</item>
+        <item name="android:colorBackground">@color/arc_bg_dark</item>
+        <item name="android:windowBackground">@color/arc_bg_dark</item>
+        <item name="android:statusBarColor">@color/arc_bg_dark</item>
+        <item name="android:navigationBarColor">@color/arc_bg_dark</item>
+    </style>
+</resources>

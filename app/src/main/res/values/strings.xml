@@ -1,0 +1,122 @@
+<resources>
+    <string name="app_name">ArcMove</string>
+    <string name="app_subtitle">Visual Chess Analysis Overlay Assistant</string>
+
+    <!-- Permission Dashboard -->
+    <string name="section_permissions">Izin Sistem Android</string>
+    <string name="perm_overlay_title">Display Over Other Apps</string>
+    <string name="perm_overlay_desc">Wajib agar gelembung &amp; panah tampil di atas aplikasi catur.</string>
+    <string name="perm_notification_title">Notifikasi Layanan</string>
+    <string name="perm_notification_desc">Diperlukan Android 13+ untuk status Foreground Service.</string>
+    <string name="perm_accessibility_title">Accessibility Service (Mode 3)</string>
+    <string name="perm_accessibility_desc">Opsional; hanya diperlukan untuk eksekusi gestur Auto-Move.</string>
+    <string name="btn_battery_optimization">Nonaktifkan Optimasi Baterai (Opsional)</string>
+    <string name="status_granted">Aktif</string>
+    <string name="status_missing">Belum Diizinkan</string>
+    <string name="status_saved">Tersimpan</string>
+    <string name="status_not_set">Belum diatur</string>
+    <string name="btn_grant_permission">Izinkan</string>
+    <string name="btn_open_settings">Pengaturan</string>
+
+    <!-- Accessibility Service Metadata -->
+    <string name="accessibility_service_label">ArcMove Auto-Move</string>
+    <string name="accessibility_service_description">Menjalankan gestur langkah catur otomatis untuk Mode 3 ArcMove dengan Package Guard dan Kill Switch 1-ketuk. Tidak membaca teks atau kata sandi layar.</string>
+
+    <!-- Advanced Settings (Fase 3) -->
+    <string name="section_advanced_settings">Pengaturan Lanjutan</string>
+    <string name="label_gemini_api_key">Gemini API Key (Opsional)</string>
+    <string name="hint_gemini_api_key">Masukkan Gemini API Key…</string>
+    <string name="btn_save_api_key">Simpan Key</string>
+    <string name="btn_clear_api_key">Hapus</string>
+    <string name="label_clock_threshold">Ambang Batas Jam Mode 2 (detik)</string>
+    <string name="label_automove_delay">Rentang Jeda Mode 3 (ms)</string>
+    <string name="hint_min_ms">Min (ms)</string>
+    <string name="hint_max_ms">Max (ms)</string>
+    <string name="label_gesture_style">Gaya Gestur Mode 3</string>
+    <string name="style_tap_to_tap">Tap-to-Tap</string>
+    <string name="style_smooth_drag">Smooth Drag</string>
+    <string name="btn_save_settings">Simpan Pengaturan</string>
+    <string name="toast_api_key_saved">Gemini API Key disimpan terenkripsi lokal.</string>
+    <string name="toast_api_key_cleared">Gemini API Key dihapus.</string>
+    <string name="toast_api_key_missing">Atur Gemini API Key di dashboard ArcMove terlebih dahulu.</string>
+    <string name="toast_settings_saved">Pengaturan lanjutan tersimpan.</string>
+    <string name="toast_accessibility_required">Aktifkan Accessibility Service ArcMove di Pengaturan untuk Mode 3.</string>
+    <string name="toast_promotion_auto_pause">Promosi terdeteksi — pilih bidak secara manual.</string>
+    <string name="toast_package_guard_stopped">Mode 3 dimatikan otomatis: keluar dari aplikasi catur.</string>
+    <string name="tactical_loading">Meminta penjelasan taktis Gemini…</string>
+    <string name="tactical_header">Pelatih Taktis Gemini</string>
+
+    <!-- Service Controls -->
+    <string name="section_overlay_control">Kontrol Overlay ArcMove</string>
+    <string name="btn_start_arcmove">Mulai ArcMove</string>
+    <string name="btn_stop_arcmove">Hentikan ArcMove</string>
+    <string name="service_status_running">Overlay Aktif</string>
+    <string name="service_status_stopped">Overlay Nonaktif</string>
+    <string name="toast_overlay_required">Izinkan "Display over other apps" terlebih dahulu.</string>
+
+    <!-- Stockfish Test Console -->
+    <string name="section_engine_console">Konsol Uji Stockfish (ARM64)</string>
+    <string name="console_subtitle">Uji mesin lokal Stockfish UCI dengan MultiPV=3 dan konversi Win%.</string>
+    <string name="hint_fen_input">Masukkan notasi FEN papan catur…</string>
+    <string name="btn_analyze_multipv">Analisis (MultiPV=3)</string>
+    <string name="btn_reset_fen">Reset FEN</string>
+    <string name="console_status_idle">Siap menganalisis posisi FEN lokal.</string>
+    <string name="console_status_analyzing">Menganalisis dengan Stockfish (Threads=2, MultiPV=3)…</string>
+    <string name="console_empty_candidates">Belum ada hasil analisis. Tekan Analisis untuk memulai.</string>
+
+    <!-- Floating Bubble & Popup Menu -->
+    <string name="bubble_content_desc">Kontrol Melayang ArcMove</string>
+    <string name="popup_close_desc">Tutup kartu menu</string>
+    <string name="popup_switch_analysis">Aktifkan Analisis</string>
+    <string name="popup_label_side">Sisi Pemain</string>
+    <string name="side_white">Putih</string>
+    <string name="side_black">Hitam</string>
+    <string name="popup_label_mode">Mode Bantuan</string>
+    <string name="mode_1_title">Mode 1: Panah Setiap Giliran</string>
+    <string name="mode_1_desc">Otomatis menampilkan 3 panah tiap giliran</string>
+    <string name="mode_2_title">Mode 2: On-Demand / Waktu</string>
+    <string name="mode_2_desc">Ketuk bubble = pindai (tahan = menu) / jam ≤ 30d</string>
+    <string name="mode_3_title">Mode 3: Auto Jalan Sendiri</string>
+    <string name="mode_3_desc">Eksekusi langkah otomatis (ketuk bubble = stop)</string>
+    <string name="btn_calibrate_board">Kalibrasi Papan &amp; Jam</string>
+    <string name="btn_learn_starting_board">Pelajari Papan Awal</string>
+    <string name="btn_learn_starting_board_done">Pelajari Papan Awal ✓</string>
+    <string name="btn_scan_now">Pindai Sekarang</string>
+    <string name="btn_test_default_arrows">Uji Panah Default</string>
+    <string name="btn_explain_tactic">Jelaskan Taktik (Gemini AI)</string>
+    <string name="btn_close_arcmove">Tutup ArcMove</string>
+
+    <!-- Placeholders & Notifications -->
+    <string name="toast_calibration_phase2">Kalibrasi Papan &amp; Jam akan diaktifkan di Fase 2A.</string>
+    <string name="toast_calibration_saved">Kalibrasi papan tersimpan.</string>
+    <string name="toast_calibrate_first">Kalibrasi papan terlebih dahulu.</string>
+    <string name="toast_calibration_required">Kalibrasi papan terlebih dahulu melalui menu gelembung.</string>
+    <string name="toast_demo_arrows_sent">3 panah rekomendasi (termasuk langkah kuda) dikirim ke overlay.</string>
+    <string name="toast_capture_permission_denied">Izin Screen Capture dibatalkan.</string>
+    <string name="toast_capture_not_running">Layanan tangkap layar belum aktif.</string>
+    <string name="toast_learn_board_needed">Tekan \"Pelajari Papan Awal\" saat papan di posisi awal permainan.</string>
+    <string name="toast_learn_board_success">Template 12 bidak berhasil dipelajari dari papan awal!</string>
+    <string name="toast_learn_board_failed">Gagal mempelajari papan awal. Pastikan papan catur terlihat jelas.</string>
+    <string name="toast_scan_invalid_board">Papan tidak terbaca valid (pastikan 2 Raja terlihat &amp; kalibrasi pas).</string>
+    <string name="toast_scan_no_moves">Stockfish tidak menemukan langkah legal pada posisi ini.</string>
+    <string name="toast_gemini_phase3">Pelatih Taktis Gemini AI akan diaktifkan di Fase 3.</string>
+    <string name="toast_automove_killswitch">Kill Switch: Mode 3 Auto-Move dihentikan instan.</string>
+
+    <!-- Screen Capture Foreground Service Notification -->
+    <string name="notif_capture_channel_name">ArcMove Screen Capture</string>
+    <string name="notif_capture_channel_desc">Membaca papan catur dan jam secara lokal di memori.</string>
+    <string name="notif_capture_title">ArcMove Vision Aktif</string>
+    <string name="notif_capture_text">Memindai papan catur secara lokal (offline).</string>
+
+    <!-- Calibration Overlay (Fase 2A) -->
+    <string name="calibration_title">Kalibrasi Papan 8×8</string>
+    <string name="calibration_hint">Geser kotak atau tarik sudut agar pas dengan papan catur.</string>
+    <string name="btn_toggle_clock_roi">ROI Jam</string>
+    <string name="btn_save_calibration">Simpan Kalibrasi</string>
+    <string name="btn_cancel">Batal</string>
+    <string name="btn_test_arrows_overlay">Tampilkan Panah di Overlay</string>
+    <string name="notif_channel_name">ArcMove Floating Overlay</string>
+    <string name="notif_channel_desc">Menjaga gelembung kontrol ArcMove tetap aktif di layar.</string>
+    <string name="notif_title">ArcMove Aktif</string>
+    <string name="notif_action_stop">Hentikan</string>
+</resources>
