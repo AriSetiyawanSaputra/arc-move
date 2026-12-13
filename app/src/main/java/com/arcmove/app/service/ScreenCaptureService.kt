@@ -73,8 +73,8 @@ class ScreenCaptureService : Service() {
 
     private val boardStateTracker = BoardStateTracker()
     private val cleanBoardDiffGate = PixelDiffGate(maxSquareDiffThreshold = 9.0f)
-    private val mode1VisibleArrowDiffGate = PixelDiffGate(maxSquareDiffThreshold = 10.0f)
-    private val mode2VisibleArrowDiffGate = PixelDiffGate(maxSquareDiffThreshold = 10.0f)
+    private val mode1VisibleArrowDiffGate = PixelDiffGate(maxSquareDiffThreshold = 13.0f)
+    private val mode2VisibleArrowDiffGate = PixelDiffGate(maxSquareDiffThreshold = 13.0f)
 
     private var monitorJob: Job? = null
     private var mode2AutoHideJob: Job? = null
@@ -88,6 +88,7 @@ class ScreenCaptureService : Service() {
     private var lastMode2ClockTriggerMs = 0L
     private var lastToastMessage: String? = null
     private var lastToastAtMs: Long = 0L
+    private var lastStepWasStabilizing: Boolean = false
 
     @Volatile
     private var lastAnalyzedFen: String? = null
@@ -97,6 +98,9 @@ class ScreenCaptureService : Service() {
 
     @Volatile
     private var mode1ArrowsShownAtMs: Long = 0L
+
+    @Volatile
+    private var mode1ArrowsShownFrameSeq: Long = 0L
 
     @Volatile
     private var mode2ArrowsShownAtMs: Long = 0L
@@ -264,6 +268,7 @@ class ScreenCaptureService : Service() {
         hasShownBlackScreenHint = false
         consecutiveRejectedFrames = 0
         movesObservedThisSession = 0
+        lastStepWasStabilizing = false
         lastAutoRelocateAttemptMs = 0L
     }
 
@@ -343,6 +348,7 @@ class ScreenCaptureService : Service() {
                         }
                         val loopDelay = when {
                             consecutiveRejectedFrames >= REJECT_IDLE_BACKOFF_THRESHOLD -> REJECT_BACKOFF_INTERVAL_MS
+                            lastStepWasStabilizing -> STABILIZING_RETRY_INTERVAL_MS
                             arrowsVisible && stillShowingArrows -> ARROW_WATCH_INTERVAL_MS
                             else -> MODE1_INTERVAL_MS
                         }
@@ -415,9 +421,19 @@ class ScreenCaptureService : Service() {
 
         // STAGE 1: Zero-flicker watch while arrows are displayed.
         if (arrowsAreVisible && !forceClassify) {
+            lastStepWasStabilizing = false
             val now = SystemClock.elapsedRealtime()
-            if (now - mode1ArrowsShownAtMs < ARROW_RENDER_SETTLE_MS) {
-                return false
+            val elapsedSinceShown = now - mode1ArrowsShownAtMs
+            if (!mode1ArrowsBaselineReady) {
+                // Wait until ArrowOverlayView has drawn AND ScreenCaptureManager has decoded at
+                // least one fresh frame AFTER arrows became visible (so baseline NEVER captures a
+                // stale pre-arrow frame that would make the arrows trigger their own clear/blink).
+                val freshFrameReady = captureManager.frameSequence > mode1ArrowsShownFrameSeq
+                if (elapsedSinceShown < ARROW_RENDER_SETTLE_MS ||
+                    (!freshFrameReady && elapsedSinceShown < ARROW_BASELINE_MAX_WAIT_MS)
+                ) {
+                    return false
+                }
             }
 
             val rawCrops = captureBoardRawNoHide(calibration, includeClock = false) ?: return false
@@ -444,14 +460,20 @@ class ScreenCaptureService : Service() {
                 return false
             }
 
-            // Player (or opponent) moved on the board! Clear old arrows immediately and let
-            // the next clean frame classify the new board position without any self-occlusion.
+            // Player (or opponent) moved on the board! Clear old arrows immediately and wait for a
+            // fresh post-move frame before Stage 2 classifies.
+            // Keep `lastAnalyzedFen` intact so if the user is mid-tap/mid-animation and Stage 2
+            // temporarily sees Unchanged, old arrows will NEVER re-flash back on screen.
             Log.d(TAG, "Mode 1 detected move while arrows visible; clearing arrows for clean scan.")
+            val seqBeforeClear = captureManager.frameSequence
             mode1ArrowsBaselineReady = false
-            lastAnalyzedFen = null
             ArcMoveStateHolder.setLatestResult(null)
             cleanBoardDiffGate.reset()
-            delay(MOVE_ANIMATION_SETTLE_MS)
+            waitForNextFrameAfter(
+                previousSeq = seqBeforeClear,
+                minWaitMs = MOVE_ANIMATION_SETTLE_MS,
+                maxWaitMs = MOVE_ANIMATION_MAX_WAIT_MS
+            )
             return true
         }
 
@@ -490,6 +512,7 @@ class ScreenCaptureService : Service() {
 
         return when (updateResult) {
             is BoardUpdateResult.Rejected -> {
+                lastStepWasStabilizing = false
                 consecutiveRejectedFrames++
                 Log.d(TAG, "Turn-based ($activeMode) frame rejected (#$consecutiveRejectedFrames): ${updateResult.reason}")
 
@@ -524,12 +547,14 @@ class ScreenCaptureService : Service() {
             }
 
             is BoardUpdateResult.Stabilizing -> {
+                lastStepWasStabilizing = true
                 consecutiveRejectedFrames = 0
                 hasShownRejectHint = false
                 true
             }
 
             is BoardUpdateResult.Unchanged -> {
+                lastStepWasStabilizing = false
                 consecutiveRejectedFrames = 0
                 hasShownRejectHint = false
                 if (updateResult.activeColor == effectiveSide && updateResult.fen != lastAnalyzedFen) {
@@ -539,6 +564,7 @@ class ScreenCaptureService : Service() {
             }
 
             is BoardUpdateResult.Updated -> {
+                lastStepWasStabilizing = false
                 consecutiveRejectedFrames = 0
                 hasShownRejectHint = false
                 if (!updateResult.isStartingPosition) {
@@ -568,7 +594,8 @@ class ScreenCaptureService : Service() {
         playerSide: PlayerSide,
         expectedMode: AssistMode
     ) {
-        val analysis = stockfishEngine.analyzeFen(fen, MODE1_MOVE_TIME_MS)
+        val moveTimeMs = ArcMoveStateHolder.currentState.speedPreset.moveTimeMs
+        val analysis = stockfishEngine.analyzeFen(fen, moveTimeMs)
         val liveState = ArcMoveStateHolder.currentState
         // Always mark this FEN as analyzed (including checkmate/stalemate with 0 legal moves)
         // so Game Over positions never trigger an infinite Stockfish re-analysis loop.
@@ -580,6 +607,7 @@ class ScreenCaptureService : Service() {
         ) {
             mode1ArrowsBaselineReady = false
             mode1ArrowsShownAtMs = SystemClock.elapsedRealtime()
+            mode1ArrowsShownFrameSeq = captureManager.frameSequence
             ArcMoveStateHolder.setLatestResult(analysis)
 
             if (expectedMode == AssistMode.AUTO_MOVE && !liveState.isAutoMovePaused) {
@@ -757,7 +785,7 @@ class ScreenCaptureService : Service() {
                         break
                     }
                     is BoardUpdateResult.Stabilizing -> {
-                        delay(120L)
+                        delay(STABILIZING_RETRY_INTERVAL_MS)
                     }
                     is BoardUpdateResult.Rejected -> {
                         lastRejectReason = result.reason
@@ -766,7 +794,7 @@ class ScreenCaptureService : Service() {
                         if (attempt == 0 && tryAutoRelocateBoard(activeCal, effectiveSide)) {
                             activeCal = ArcMoveStateHolder.currentState.calibration ?: activeCal
                         } else {
-                            delay(120L)
+                            delay(STABILIZING_RETRY_INTERVAL_MS)
                         }
                     }
                 }
@@ -788,18 +816,24 @@ class ScreenCaptureService : Service() {
                 forceFenActiveColor(stableFen, effectiveSide)
             }
 
-            val analysis = stockfishEngine.analyzeFen(fenToAnalyze, MODE2_MOVE_TIME_MS)
+            val moveTimeMs = ArcMoveStateHolder.currentState.speedPreset.moveTimeMs
+            val analysis = stockfishEngine.analyzeFen(fenToAnalyze, moveTimeMs)
             if (analysis.candidates.isEmpty()) {
                 showToast(stockfishEngine.lastError.value ?: getString(R.string.toast_scan_no_moves))
                 return
             }
 
+            val seqBeforeArrows = captureManager.frameSequence
             mode2ArrowsShownAtMs = SystemClock.elapsedRealtime()
             ArcMoveStateHolder.setLatestResult(analysis)
             ArcMoveStateHolder.setAnalysisEnabled(true)
 
-            // Wait briefly for the 3 arrows to draw on screen, then lock the zero-flicker baseline.
-            delay(ARROW_RENDER_SETTLE_MS)
+            // Wait for arrows to draw AND at least one fresh decoded frame before locking baseline.
+            waitForNextFrameAfter(
+                previousSeq = seqBeforeArrows,
+                minWaitMs = ARROW_RENDER_SETTLE_MS,
+                maxWaitMs = ARROW_BASELINE_MAX_WAIT_MS
+            )
             captureBoardRawNoHide(calibration, includeClock = false)?.let { baseline ->
                 try {
                     baseline.boardBitmap?.let { mode2VisibleArrowDiffGate.setBaseline(it) }
@@ -988,6 +1022,27 @@ class ScreenCaptureService : Service() {
     }
 
     /**
+     * Waits at least [minWaitMs] and until [ScreenCaptureManager.frameSequence] advances past
+     * [previousSeq] (capped at [maxWaitMs]) so subsequent reads never observe a stale pre-change
+     * frame from the 200ms capture throttle buffer.
+     */
+    private suspend fun waitForNextFrameAfter(
+        previousSeq: Long,
+        minWaitMs: Long,
+        maxWaitMs: Long
+    ) {
+        delay(minWaitMs)
+        var waitedMs = minWaitMs
+        while (captureManager.isRunning &&
+            captureManager.frameSequence <= previousSeq &&
+            waitedMs < maxWaitMs
+        ) {
+            delay(25L)
+            waitedMs += 25L
+        }
+    }
+
+    /**
      * Captures the current board crop WITHOUT hiding arrows — used for zero-flicker change watching.
      */
     private suspend fun captureBoardRawNoHide(
@@ -1159,14 +1214,15 @@ class ScreenCaptureService : Service() {
         private const val POST_POPUP_CLOSE_DELAY_MS = 160L
         private const val POST_PERMISSION_DIALOG_DELAY_MS = 750L
         private const val FIRST_FRAME_WAIT_MAX_MS = 600L
-        private const val ARROW_RENDER_SETTLE_MS = 100L
-        private const val MOVE_ANIMATION_SETTLE_MS = 140L
+        private const val ARROW_RENDER_SETTLE_MS = 130L
+        private const val ARROW_BASELINE_MAX_WAIT_MS = 280L
+        private const val MOVE_ANIMATION_SETTLE_MS = 120L
+        private const val MOVE_ANIMATION_MAX_WAIT_MS = 260L
         private const val ANTI_OCCLUSION_DELAY_MS = 25L
         private const val ANTI_OCCLUSION_EXTRA_MAX_MS = 180L
-        private const val ARROW_WATCH_INTERVAL_MS = 100L
-        private const val MODE1_INTERVAL_MS = 220L
-        private const val MODE1_MOVE_TIME_MS = 500L
-        private const val MODE2_MOVE_TIME_MS = 600L
+        private const val ARROW_WATCH_INTERVAL_MS = 80L
+        private const val STABILIZING_RETRY_INTERVAL_MS = 100L
+        private const val MODE1_INTERVAL_MS = 110L
         private const val MODE2_CLOCK_OCR_INTERVAL_MS = 1000L
         private const val MODE2_LOOP_TICK_MS = 300L
         private const val MODE2_MOVE_GRACE_MS = 180L

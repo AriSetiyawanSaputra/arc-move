@@ -3,6 +3,7 @@ package com.arcmove.app.util
 import android.content.Context
 import android.content.SharedPreferences
 import android.graphics.Rect
+import com.arcmove.app.model.AnalysisSpeedPreset
 import com.arcmove.app.model.BoardCalibration
 import com.arcmove.app.model.PlayerSide
 import com.arcmove.app.service.GestureStyle
@@ -105,6 +106,16 @@ class PrefsManager(context: Context) {
             .getOrDefault(PlayerSide.WHITE)
     }
 
+    fun saveSpeedPreset(preset: AnalysisSpeedPreset) {
+        prefs.edit().putString(KEY_SPEED_PRESET, preset.name).apply()
+    }
+
+    fun loadSpeedPreset(): AnalysisSpeedPreset {
+        val raw = prefs.getString(KEY_SPEED_PRESET, AnalysisSpeedPreset.BLITZ.name)
+        return runCatching { AnalysisSpeedPreset.valueOf(raw ?: AnalysisSpeedPreset.BLITZ.name) }
+            .getOrDefault(AnalysisSpeedPreset.BLITZ)
+    }
+
     fun saveClockThresholdSeconds(seconds: Int) {
         prefs.edit().putInt(KEY_CLOCK_THRESHOLD_SEC, seconds.coerceIn(5, 300)).apply()
     }
@@ -154,6 +165,7 @@ class PrefsManager(context: Context) {
         private const val KEY_SCREEN_WIDTH = "screen_width"
         private const val KEY_SCREEN_HEIGHT = "screen_height"
         private const val KEY_PLAYER_SIDE = "player_side"
+        private const val KEY_SPEED_PRESET = "speed_preset"
         private const val KEY_CLOCK_THRESHOLD_SEC = "clock_threshold_sec"
         private const val KEY_AUTO_MIN_DELAY_MS = "auto_min_delay_ms"
         private const val KEY_AUTO_MAX_DELAY_MS = "auto_max_delay_ms"

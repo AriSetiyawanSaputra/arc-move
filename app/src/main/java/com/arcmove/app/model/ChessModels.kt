@@ -13,6 +13,15 @@ enum class PlayerSide {
     BLACK
 }
 
+/**
+ * Stockfish analysis speed preset balancing move latency (for 1-minute Bullet) vs search depth.
+ */
+enum class AnalysisSpeedPreset(val moveTimeMs: Long) {
+    BULLET(150L),
+    BLITZ(300L),
+    RAPID(500L)
+}
+
 data class BoardCalibration(
     val boardRect: Rect,
     val clockRect: Rect? = null,
@@ -43,6 +52,7 @@ data class ArcMoveUiState(
     val isTemplateCalibrated: Boolean = false,
     val activeMode: AssistMode = AssistMode.EVERY_TURN,
     val playerSide: PlayerSide = PlayerSide.WHITE,
+    val speedPreset: AnalysisSpeedPreset = AnalysisSpeedPreset.BLITZ,
     val calibration: BoardCalibration? = null,
     val latestResult: EngineAnalysisResult? = null,
     val clockThresholdSeconds: Int = 30,

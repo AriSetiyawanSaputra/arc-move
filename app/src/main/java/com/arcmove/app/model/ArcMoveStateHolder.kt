@@ -82,6 +82,10 @@ object ArcMoveStateHolder {
         _uiState.update { it.copy(playerSide = side) }
     }
 
+    fun setSpeedPreset(preset: AnalysisSpeedPreset) {
+        _uiState.update { it.copy(speedPreset = preset) }
+    }
+
     fun setCalibration(calibration: BoardCalibration?) {
         _uiState.update { it.copy(calibration = calibration) }
     }

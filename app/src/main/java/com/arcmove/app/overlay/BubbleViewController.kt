@@ -21,6 +21,7 @@ import androidx.core.content.ContextCompat
 import com.arcmove.app.R
 import com.arcmove.app.databinding.OverlayFloatingBubbleBinding
 import com.arcmove.app.databinding.OverlayPopupMenuBinding
+import com.arcmove.app.model.AnalysisSpeedPreset
 import com.arcmove.app.model.ArcMoveUiState
 import com.arcmove.app.model.AssistMode
 import com.arcmove.app.model.PlayerSide
@@ -38,6 +39,7 @@ class BubbleViewController(
     interface Callbacks {
         fun onToggleAnalysis(enabled: Boolean)
         fun onSelectPlayerSide(side: PlayerSide)
+        fun onSelectSpeedPreset(preset: AnalysisSpeedPreset)
         fun onSelectAssistMode(mode: AssistMode)
         fun onCalibrateClicked()
         fun onLearnStartingBoardClicked()
@@ -173,6 +175,29 @@ class BubbleViewController(
                     themedContext,
                     if (!isWhite) R.color.arc_bg_dark else R.color.arc_text_primary
                 )
+            )
+
+            // Analysis speed preset segments
+            val isBullet = state.speedPreset == AnalysisSpeedPreset.BULLET
+            val isBlitz = state.speedPreset == AnalysisSpeedPreset.BLITZ
+            val isRapid = state.speedPreset == AnalysisSpeedPreset.RAPID
+            popupBinding.btnSpeedBullet.setBackgroundResource(
+                if (isBullet) R.drawable.bg_segment_selected else R.drawable.bg_segment_unselected
+            )
+            popupBinding.btnSpeedBullet.setTextColor(
+                ContextCompat.getColor(themedContext, if (isBullet) R.color.arc_bg_dark else R.color.arc_text_primary)
+            )
+            popupBinding.btnSpeedBlitz.setBackgroundResource(
+                if (isBlitz) R.drawable.bg_segment_selected else R.drawable.bg_segment_unselected
+            )
+            popupBinding.btnSpeedBlitz.setTextColor(
+                ContextCompat.getColor(themedContext, if (isBlitz) R.color.arc_bg_dark else R.color.arc_text_primary)
+            )
+            popupBinding.btnSpeedRapid.setBackgroundResource(
+                if (isRapid) R.drawable.bg_segment_selected else R.drawable.bg_segment_unselected
+            )
+            popupBinding.btnSpeedRapid.setTextColor(
+                ContextCompat.getColor(themedContext, if (isRapid) R.color.arc_bg_dark else R.color.arc_text_primary)
             )
 
             // 3 Mode Radio Cards
@@ -401,6 +426,18 @@ class BubbleViewController(
 
         popupBinding.btnSideBlack.setOnClickListener {
             callbacks.onSelectPlayerSide(PlayerSide.BLACK)
+        }
+
+        popupBinding.btnSpeedBullet.setOnClickListener {
+            callbacks.onSelectSpeedPreset(AnalysisSpeedPreset.BULLET)
+        }
+
+        popupBinding.btnSpeedBlitz.setOnClickListener {
+            callbacks.onSelectSpeedPreset(AnalysisSpeedPreset.BLITZ)
+        }
+
+        popupBinding.btnSpeedRapid.setOnClickListener {
+            callbacks.onSelectSpeedPreset(AnalysisSpeedPreset.RAPID)
         }
 
         popupBinding.cardMode1.setOnClickListener {

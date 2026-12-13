@@ -22,6 +22,7 @@ import com.arcmove.app.R
 import com.arcmove.app.ai.GeminiTacticalCoachClient
 import com.arcmove.app.ai.TacticalCoachResult
 import com.arcmove.app.engine.WinProbabilityCalculator
+import com.arcmove.app.model.AnalysisSpeedPreset
 import com.arcmove.app.model.ArcMoveStateHolder
 import com.arcmove.app.model.ArcMoveUiState
 import com.arcmove.app.model.AssistMode
@@ -88,6 +89,7 @@ class FloatingBubbleService : Service() {
             }
         }
         ArcMoveStateHolder.setPlayerSide(prefsManager.loadPlayerSide())
+        ArcMoveStateHolder.setSpeedPreset(prefsManager.loadSpeedPreset())
         ArcMoveStateHolder.setClockThresholdSeconds(prefsManager.loadClockThresholdSeconds())
         if (!ArcMoveStateHolder.currentState.isTemplateCalibrated) {
             ArcMoveStateHolder.setTemplateCalibrated(
@@ -146,6 +148,11 @@ class FloatingBubbleService : Service() {
                 override fun onSelectPlayerSide(side: PlayerSide) {
                     prefsManager.savePlayerSide(side)
                     ArcMoveStateHolder.setPlayerSide(side)
+                }
+
+                override fun onSelectSpeedPreset(preset: AnalysisSpeedPreset) {
+                    prefsManager.saveSpeedPreset(preset)
+                    ArcMoveStateHolder.setSpeedPreset(preset)
                 }
 
                 override fun onSelectAssistMode(mode: AssistMode) {

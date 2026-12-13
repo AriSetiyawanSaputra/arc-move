@@ -71,6 +71,10 @@
     <string name="popup_label_side">Sisi Pemain</string>
     <string name="side_white">Putih</string>
     <string name="side_black">Hitam</string>
+    <string name="popup_label_speed">Kecepatan Analisis</string>
+    <string name="speed_bullet">Bullet</string>
+    <string name="speed_blitz">Blitz</string>
+    <string name="speed_rapid">Rapid</string>
     <string name="popup_label_mode">Mode Bantuan</string>
     <string name="mode_1_title">Mode 1: Panah Setiap Giliran</string>
     <string name="mode_1_desc">Otomatis menampilkan 3 panah tiap giliran</string>

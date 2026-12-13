@@ -48,7 +48,7 @@ data class CapturedCrops(
  * 2. **2x downscaled VirtualDisplay:** Renders at half linear resolution (e.g., 540x1200 on
  *    1080x2400 displays = 75% lower GPU fill-rate and 4x smaller frame buffer) while preserving
  *    ~67x67px per chess square (well above the 24x24/32x32 classifier resolution).
- * 3. **6 FPS decode throttle + single reused Bitmap buffer:** Excess VSync frames during
+ * 3. **10 FPS decode throttle + single reused Bitmap buffer:** Excess VSync frames during
  *    60-120Hz animations (e.g., Chrome Game Over modals) are immediately closed without copying.
  */
 class ScreenCaptureManager(context: Context) {
@@ -314,7 +314,7 @@ class ScreenCaptureManager(context: Context) {
 
         try {
             val now = SystemClock.elapsedRealtime()
-            // Cap decoding to ~6 FPS (160ms) so 60-120Hz animations drop cleanly with zero work.
+            // Cap decoding to ~10 FPS (100ms) for snappy Bullet chess latency while dropping excess 60-120Hz frames.
             if (reusableFrameBitmap != null && now - lastDecodedAtMs < MIN_LISTENER_DECODE_MS) {
                 return
             }
@@ -464,6 +464,6 @@ class ScreenCaptureManager(context: Context) {
         private const val VIRTUAL_DISPLAY_NAME = "ArcMoveCaptureDisplay"
         private const val VIRTUAL_DISPLAY_DOWNSCALE = 2
         private const val MAX_IMAGES = 4
-        private const val MIN_LISTENER_DECODE_MS = 200L
+        private const val MIN_LISTENER_DECODE_MS = 100L
     }
 }

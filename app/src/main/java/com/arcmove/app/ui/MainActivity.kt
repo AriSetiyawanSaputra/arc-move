@@ -78,6 +78,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         ArcMoveStateHolder.setPlayerSide(prefsManager.loadPlayerSide())
+        ArcMoveStateHolder.setSpeedPreset(prefsManager.loadSpeedPreset())
         ArcMoveStateHolder.setClockThresholdSeconds(prefsManager.loadClockThresholdSeconds())
 
         setupInitialInputs()
