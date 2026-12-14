@@ -19,10 +19,14 @@ import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.arcmove.app.R
+import com.arcmove.app.engine.FenSanityValidator
+import com.arcmove.app.engine.FenValidationResult
 import com.arcmove.app.engine.StockfishEngine
+import com.arcmove.app.license.LicenseManager
 import com.arcmove.app.model.ArcMoveStateHolder
 import com.arcmove.app.model.AssistMode
 import com.arcmove.app.model.BoardCalibration
+import com.arcmove.app.model.OverlayStatus
 import com.arcmove.app.model.PlayerSide
 import com.arcmove.app.ui.MainActivity
 import com.arcmove.app.util.PrefsManager
@@ -30,12 +34,15 @@ import com.arcmove.app.vision.AdaptiveTemplateClassifier
 import com.arcmove.app.vision.BoardAutoLocator
 import com.arcmove.app.vision.BoardStateTracker
 import com.arcmove.app.vision.BoardUpdateResult
+import com.arcmove.app.vision.CalibrationGeometryResult
 import com.arcmove.app.vision.CapturedCrops
 import com.arcmove.app.vision.ClockOcrReader
 import com.arcmove.app.vision.OnnxBoardClassifier
 import com.arcmove.app.vision.PieceType
 import com.arcmove.app.vision.PixelDiffGate
 import com.arcmove.app.vision.ScreenCaptureManager
+import com.arcmove.app.vision.StickyArrowDecision
+import com.arcmove.app.vision.StickyArrowStateMachine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -50,13 +57,17 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /**
- * Android 14+ compliant Foreground Service (`mediaProjection`) orchestrating:
- * - Zero-flicker two-stage board monitoring (watches raw frames while arrows are visible so
- *   arrows NEVER blink on a static board; clears/hides arrows only when a move occurs)
- * - Hybrid piece classification (`OnnxBoardClassifier` -> `AdaptiveTemplateClassifier` fallback)
- * - `BoardStateTracker` (2-frame stability debounce + full chess legality + 2-ply fast-reply support)
- * - Mode 1 (`EVERY_TURN`) continuous monitoring
- * - Mode 2 (`ON_DEMAND_CLOCK`) 1 FPS ML Kit clock OCR + manual one-shot scan + 6s auto-hide
+ * Android 14+ compliant Foreground Service (`mediaProjection`) hardened for **Chess.com on Firefox**:
+ * - **Sticky Arrows & Strict 8x8 ROI Masking:** Arrows remain solid until a valid DIFFERENT FEN
+ *   is confirmed stable across >= 2 consecutive frames, or until explicit Force Reset / Recalibrate / Stop.
+ * - **FEN Sanity Validator & Smart Auto-Retry (2x):** Rejects invalid FENs and retries up to 2x
+ *   (300ms delay) on mid-animation captures or `bestmove (none)`.
+ * - **Mode 2 Force Reset:** Every manual scan tap immediately clears old arrows, sends `stop` to
+ *   Stockfish, clears stale tracker state, and captures the live board fresh.
+ * - **Hardened Auto-Calibration (3x retry):** Detects Chess.com 8x8 grids across all themes and
+ *   Firefox top/bottom toolbar offsets with strict aspect-ratio (0.92..1.08) & width (>=55%) validation.
+ * - **Lifecycle Resilience:** Isolated per-iteration error handling, strict `Image`/`Bitmap` cleanup,
+ *   Stockfish 3.5s watchdog + auto-restart, and clear warning status on `MediaProjection.Callback.onStop()`.
  */
 class ScreenCaptureService : Service() {
 
@@ -72,18 +83,17 @@ class ScreenCaptureService : Service() {
     private lateinit var clockOcrReader: ClockOcrReader
 
     private val boardStateTracker = BoardStateTracker()
-    private val cleanBoardDiffGate = PixelDiffGate(maxSquareDiffThreshold = 9.0f)
-    private val mode1VisibleArrowDiffGate = PixelDiffGate(maxSquareDiffThreshold = 13.0f)
-    private val mode2VisibleArrowDiffGate = PixelDiffGate(maxSquareDiffThreshold = 13.0f)
+    private val stickyArrows = StickyArrowStateMachine(requiredStableFrames = 2)
+    private val cleanBoardDiffGate = PixelDiffGate(maxSquareDiffThreshold = 9.5f)
+    private val visibleArrowDiffGate = PixelDiffGate(maxSquareDiffThreshold = 16.0f)
 
     private var monitorJob: Job? = null
-    private var mode2AutoHideJob: Job? = null
+    private var oneShotScanJob: Job? = null
+    private var autoCalibrateJob: Job? = null
 
     private var hasShownTemplateHint = false
-    private var hasShownRejectHint = false
     private var hasShownBlackScreenHint = false
     private var consecutiveRejectedFrames = 0
-    private var movesObservedThisSession = 0
     private var lastAutoRelocateAttemptMs = 0L
     private var lastMode2ClockTriggerMs = 0L
     private var lastToastMessage: String? = null
@@ -94,19 +104,19 @@ class ScreenCaptureService : Service() {
     private var lastAnalyzedFen: String? = null
 
     @Volatile
-    private var mode1ArrowsBaselineReady: Boolean = false
+    private var arrowsBaselineReady: Boolean = false
 
     @Volatile
-    private var mode1ArrowsShownAtMs: Long = 0L
+    private var arrowsShownAtMs: Long = 0L
 
     @Volatile
-    private var mode1ArrowsShownFrameSeq: Long = 0L
-
-    @Volatile
-    private var mode2ArrowsShownAtMs: Long = 0L
+    private var arrowsShownFrameSeq: Long = 0L
 
     @Volatile
     private var isOneShotScanRunning: Boolean = false
+
+    @Volatile
+    private var isAutoCalibrating: Boolean = false
 
     override fun onCreate() {
         super.onCreate()
@@ -124,17 +134,52 @@ class ScreenCaptureService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP_CAPTURE) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        // Mandatory Service Guard: reject capture startup/actions unless license is currently valid.
+        if (!LicenseManager.getInstance(applicationContext).isLicenseCurrentlyAuthorized()) {
+            Log.w(TAG, "ScreenCaptureService stopped by Service Guard: license unauthorized.")
+            if (intent?.action == ACTION_START_CAPTURE) {
+                startForegroundSafely()
+            }
+            if (activeInstance === this) {
+                ArcMoveStateHolder.setCaptureRunning(false)
+            }
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
         when (intent?.action) {
             ACTION_STOP_CAPTURE -> {
                 stopSelf()
                 return START_NOT_STICKY
             }
 
+            ACTION_AUTO_CALIBRATE -> {
+                if (captureManager.isRunning) {
+                    launchAutoCalibration(delayBeforeMs = POST_POPUP_CLOSE_DELAY_MS)
+                } else {
+                    Toast.makeText(this, getString(R.string.toast_capture_not_running), Toast.LENGTH_SHORT).show()
+                    stopSelf()
+                }
+                return START_NOT_STICKY
+            }
+
             ACTION_LEARN_STARTING_BOARD -> {
                 if (captureManager.isRunning) {
                     serviceScope.launch {
-                        delay(POST_POPUP_CLOSE_DELAY_MS)
-                        performLearnStartingBoard()
+                        try {
+                            delay(POST_POPUP_CLOSE_DELAY_MS)
+                            performLearnStartingBoard()
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (e: Exception) {
+                            Log.e(TAG, "Learn starting board error: ${e.message}")
+                            ArcMoveStateHolder.setOverlayStatus(OverlayStatus.BOARD_UNREADABLE)
+                        }
                     }
                 } else {
                     Toast.makeText(this, getString(R.string.toast_capture_not_running), Toast.LENGTH_SHORT).show()
@@ -145,10 +190,7 @@ class ScreenCaptureService : Service() {
 
             ACTION_SCAN_NOW -> {
                 if (captureManager.isRunning) {
-                    serviceScope.launch {
-                        delay(POST_POPUP_CLOSE_DELAY_MS)
-                        performOneShotScan(triggerReason = "Manual")
-                    }
+                    launchManualMode2Scan(delayBeforeMs = POST_POPUP_CLOSE_DELAY_MS)
                 } else {
                     Toast.makeText(this, getString(R.string.toast_capture_not_running), Toast.LENGTH_SHORT).show()
                     stopSelf()
@@ -193,8 +235,13 @@ class ScreenCaptureService : Service() {
 
                 val started = captureManager.start(projection) {
                     if (activeInstance === this) {
+                        stickyArrows.forceReset()
                         ArcMoveStateHolder.setCaptureRunning(false)
                         ArcMoveStateHolder.setLatestResult(null)
+                        ArcMoveStateHolder.setOverlayStatus(OverlayStatus.PROJECTION_STOPPED)
+                        serviceScope.launch {
+                            showToast(getString(R.string.toast_projection_stopped))
+                        }
                     }
                     stopSelf()
                 }
@@ -208,21 +255,26 @@ class ScreenCaptureService : Service() {
                 }
 
                 ArcMoveStateHolder.setCaptureRunning(true)
+                ArcMoveStateHolder.setOverlayStatus(OverlayStatus.READY)
                 resetSessionTrackers()
                 startMonitoringLoop()
 
-                if (pendingAction == ACTION_LEARN_STARTING_BOARD) {
-                    serviceScope.launch {
-                        delay(POST_PERMISSION_DIALOG_DELAY_MS)
-                        waitForFirstFrame()
-                        performLearnStartingBoard()
+                when (pendingAction) {
+                    ACTION_AUTO_CALIBRATE -> launchAutoCalibration(delayBeforeMs = POST_PERMISSION_DIALOG_DELAY_MS)
+                    ACTION_LEARN_STARTING_BOARD -> {
+                        serviceScope.launch {
+                            try {
+                                delay(POST_PERMISSION_DIALOG_DELAY_MS)
+                                waitForFirstFrame()
+                                performLearnStartingBoard()
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (e: Exception) {
+                                Log.e(TAG, "Pending learn board error: ${e.message}")
+                            }
+                        }
                     }
-                } else if (pendingAction == ACTION_SCAN_NOW) {
-                    serviceScope.launch {
-                        delay(POST_PERMISSION_DIALOG_DELAY_MS)
-                        waitForFirstFrame()
-                        performOneShotScan(triggerReason = "Manual")
-                    }
+                    ACTION_SCAN_NOW -> launchManualMode2Scan(delayBeforeMs = POST_PERMISSION_DIALOG_DELAY_MS)
                 }
 
                 return START_NOT_STICKY
@@ -237,8 +289,10 @@ class ScreenCaptureService : Service() {
 
     override fun onDestroy() {
         monitorJob?.cancel()
-        mode2AutoHideJob?.cancel()
+        oneShotScanJob?.cancel()
+        autoCalibrateJob?.cancel()
         serviceScope.cancel()
+        stickyArrows.forceReset()
         ArcMoveStateHolder.setArrowsTemporarilyHidden(false)
         captureManager.stop()
         clockOcrReader.close()
@@ -254,20 +308,70 @@ class ScreenCaptureService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    private fun launchManualMode2Scan(delayBeforeMs: Long) {
+        // Mode 2 Force Reset immediately on tap: clear old arrows & cancel previous scan.
+        oneShotScanJob?.cancel()
+        stickyArrows.forceReset()
+        arrowsBaselineReady = false
+        lastAnalyzedFen = null
+        ArcMoveStateHolder.setLatestResult(null)
+        ArcMoveStateHolder.setOverlayStatus(OverlayStatus.SCANNING)
+
+        oneShotScanJob = serviceScope.launch {
+            try {
+                // Stop any ongoing Stockfish calculation immediately before new capture.
+                stockfishEngine.stopCurrentSearch()
+                delay(delayBeforeMs)
+                performOneShotScan(triggerReason = "Manual")
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                Log.e(TAG, "Mode 2 manual scan error: ${e.message}")
+                ArcMoveStateHolder.setOverlayStatus(OverlayStatus.BOARD_UNREADABLE)
+                showToast(getString(R.string.toast_scan_invalid_board))
+            }
+        }
+    }
+
+    private fun launchAutoCalibration(delayBeforeMs: Long) {
+        autoCalibrateJob?.cancel()
+        oneShotScanJob?.cancel()
+        stickyArrows.forceReset()
+        arrowsBaselineReady = false
+        lastAnalyzedFen = null
+        // Clear old coordinates immediately so Firefox scroll offsets never linger.
+        prefsManager.clearCalibration()
+        ArcMoveStateHolder.setCalibration(null)
+        ArcMoveStateHolder.setLatestResult(null)
+        ArcMoveStateHolder.setOverlayStatus(OverlayStatus.CALIBRATING)
+
+        autoCalibrateJob = serviceScope.launch {
+            try {
+                stockfishEngine.stopCurrentSearch()
+                delay(delayBeforeMs)
+                performAutoCalibrationWithRetry()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                Log.e(TAG, "Auto-calibration failed with exception: ${e.message}")
+                ArcMoveStateHolder.setOverlayStatus(OverlayStatus.BOARD_UNREADABLE)
+                showToast(getString(R.string.toast_autocalibrate_failed))
+            }
+        }
+    }
+
     private fun resetSessionTrackers() {
         boardStateTracker.clear()
+        stickyArrows.forceReset()
         cleanBoardDiffGate.reset()
-        mode1VisibleArrowDiffGate.reset()
-        mode2VisibleArrowDiffGate.reset()
+        visibleArrowDiffGate.reset()
         lastAnalyzedFen = null
-        mode1ArrowsBaselineReady = false
-        mode1ArrowsShownAtMs = 0L
-        mode2ArrowsShownAtMs = 0L
+        arrowsBaselineReady = false
+        arrowsShownAtMs = 0L
+        arrowsShownFrameSeq = 0L
         hasShownTemplateHint = false
-        hasShownRejectHint = false
         hasShownBlackScreenHint = false
         consecutiveRejectedFrames = 0
-        movesObservedThisSession = 0
         lastStepWasStabilizing = false
         lastAutoRelocateAttemptMs = 0L
     }
@@ -280,204 +384,343 @@ class ScreenCaptureService : Service() {
             var wasEnabled = false
             var forceClassifyNextFrame = true
             var lastClockPollMs = 0L
+            var wasPopupOpen = false
+            var popupClosedAtMs = 0L
 
             waitForFirstFrame()
 
             while (isActive && captureManager.isRunning) {
-                val state = ArcMoveStateHolder.currentState
-                val calibration = state.calibration
-                    ?: prefsManager.loadCalibration()?.also { ArcMoveStateHolder.setCalibration(it) }
+                // Isolated per-iteration exception boundary: one corrupt frame NEVER stops the loop.
+                try {
+                    val state = ArcMoveStateHolder.currentState
+                    val calibration = state.calibration
+                        ?: prefsManager.loadCalibration()?.also { ArcMoveStateHolder.setCalibration(it) }
 
-                if (!state.isAnalysisEnabled || calibration == null) {
-                    wasEnabled = false
-                    delay(IDLE_POLL_MS)
-                    continue
-                }
-
-                // Reset diff gate & re-analyze trigger whenever analysis turns ON or mode/side changes.
-                if (!wasEnabled || state.activeMode != lastMode || state.playerSide != lastSide) {
-                    wasEnabled = true
-                    lastMode = state.activeMode
-                    lastSide = state.playerSide
-                    cleanBoardDiffGate.reset()
-                    mode1VisibleArrowDiffGate.reset()
-                    mode1ArrowsBaselineReady = false
-                    lastAnalyzedFen = null
-                    forceClassifyNextFrame = true
-                    hasShownRejectHint = false
-                    consecutiveRejectedFrames = 0
-                    mode2AutoHideJob?.cancel()
-                    if (state.activeMode == AssistMode.ON_DEMAND_CLOCK) {
-                        ArcMoveStateHolder.setLatestResult(null)
-                    }
-                }
-
-                when (state.activeMode) {
-                    AssistMode.EVERY_TURN, AssistMode.AUTO_MOVE -> {
-                        if (state.activeMode == AssistMode.AUTO_MOVE) {
-                            if (!ArcMoveAccessibilityService.isServiceConnected) {
-                                showToast(getString(R.string.toast_accessibility_required))
-                                ArcMoveStateHolder.setAnalysisEnabled(false)
-                                delay(IDLE_POLL_MS)
-                                continue
-                            }
-
-                            // Pause vision while Mode 3 is tapping/dragging (and for 450ms after)
-                            // so we NEVER capture mid-gesture legal-move dots or half-moved pieces.
-                            val nowMs = SystemClock.elapsedRealtime()
-                            val gestureBusy = ArcMoveAccessibilityService.isExecutingGesture ||
-                                (nowMs - ArcMoveAccessibilityService.lastGestureFinishedAtMs < MODE3_POST_GESTURE_SETTLE_MS)
-                            if (gestureBusy) {
-                                forceClassifyNextFrame = true
-                                cleanBoardDiffGate.reset()
-                                delay(150L)
-                                continue
-                            }
-                        }
-
-                        val arrowsVisible = state.latestResult != null &&
-                            state.latestResult.candidates.isNotEmpty()
-                        forceClassifyNextFrame = runTurnBasedStep(
-                            calibration = calibration,
-                            playerSide = state.playerSide,
-                            activeMode = state.activeMode,
-                            forceClassify = forceClassifyNextFrame
-                        )
-                        val stillShowingArrows = ArcMoveStateHolder.currentState.let {
-                            it.latestResult != null && it.latestResult.candidates.isNotEmpty()
-                        }
-                        val loopDelay = when {
-                            consecutiveRejectedFrames >= REJECT_IDLE_BACKOFF_THRESHOLD -> REJECT_BACKOFF_INTERVAL_MS
-                            lastStepWasStabilizing -> STABILIZING_RETRY_INTERVAL_MS
-                            arrowsVisible && stillShowingArrows -> ARROW_WATCH_INTERVAL_MS
-                            else -> MODE1_INTERVAL_MS
-                        }
-                        delay(loopDelay)
+                    if (isAutoCalibrating || !state.isAnalysisEnabled || calibration == null) {
+                        wasEnabled = false
+                        delay(IDLE_POLL_MS)
+                        continue
                     }
 
-                    AssistMode.ON_DEMAND_CLOCK -> {
-                        val now = SystemClock.elapsedRealtime()
-                        val arrowsVisible = state.latestResult != null &&
-                            state.latestResult.candidates.isNotEmpty()
+                    // Pause board-diff & OCR watchers while the 260dp floating popup menu is open
+                    // (and for 300ms after closing) so the popup never triggers false board changes.
+                    val popupOpen = ArcMoveStateHolder.isPopupMenuOpen.value
+                    if (popupOpen) {
+                        wasPopupOpen = true
+                        delay(ARROW_WATCH_INTERVAL_MS)
+                        continue
+                    }
+                    if (wasPopupOpen) {
+                        wasPopupOpen = false
+                        popupClosedAtMs = SystemClock.elapsedRealtime()
+                    }
+                    if (popupClosedAtMs > 0L &&
+                        SystemClock.elapsedRealtime() - popupClosedAtMs < POST_POPUP_CLOSE_SETTLE_MS
+                    ) {
+                        delay(ARROW_WATCH_INTERVAL_MS)
+                        continue
+                    }
 
-                        // Zero-flicker move watcher: reads raw board WITHOUT hiding arrows.
-                        if (!isOneShotScanRunning &&
-                            arrowsVisible &&
-                            now - mode2ArrowsShownAtMs >= MODE2_MOVE_GRACE_MS
-                        ) {
-                            checkMode2MoveCompletionWithoutFlicker(calibration)
+                    // Reset trackers when analysis toggles ON or mode/side explicitly switches.
+                    if (!wasEnabled || state.activeMode != lastMode || state.playerSide != lastSide) {
+                        val switchedModeOrSide = (lastMode != null && state.activeMode != lastMode) ||
+                            (lastSide != null && state.playerSide != lastSide)
+                        wasEnabled = true
+                        lastMode = state.activeMode
+                        lastSide = state.playerSide
+                        cleanBoardDiffGate.reset()
+                        visibleArrowDiffGate.reset()
+                        arrowsBaselineReady = false
+                        lastAnalyzedFen = null
+                        forceClassifyNextFrame = true
+                        consecutiveRejectedFrames = 0
+                        if (switchedModeOrSide) {
+                            stickyArrows.forceReset()
+                            ArcMoveStateHolder.setLatestResult(null)
+                            ArcMoveStateHolder.setOverlayStatus(OverlayStatus.READY)
                         }
+                    }
 
-                        // Poll player clock ROI at 1 FPS (1000ms) when calibrated.
-                        val clockRect = calibration.clockRect
-                        if (!isOneShotScanRunning &&
-                            clockRect != null &&
-                            now - lastClockPollMs >= MODE2_CLOCK_OCR_INTERVAL_MS
-                        ) {
-                            lastClockPollMs = now
-                            runMode2ClockCheck(
+                    when (state.activeMode) {
+                        AssistMode.EVERY_TURN -> {
+                            val arrowsVisible = stickyArrows.hasActiveArrows &&
+                                state.latestResult != null &&
+                                state.latestResult.candidates.isNotEmpty()
+                            forceClassifyNextFrame = runMode1Step(
                                 calibration = calibration,
-                                clockRect = clockRect,
-                                thresholdSeconds = state.clockThresholdSeconds
+                                playerSide = state.playerSide,
+                                forceClassify = forceClassifyNextFrame
                             )
+                            val stillShowingArrows = ArcMoveStateHolder.currentState.let {
+                                it.latestResult != null && it.latestResult.candidates.isNotEmpty()
+                            }
+                            val loopDelay = when {
+                                consecutiveRejectedFrames >= REJECT_IDLE_BACKOFF_THRESHOLD -> REJECT_BACKOFF_INTERVAL_MS
+                                lastStepWasStabilizing -> STABILIZING_RETRY_INTERVAL_MS
+                                arrowsVisible && stillShowingArrows -> ARROW_WATCH_INTERVAL_MS
+                                else -> MODE1_INTERVAL_MS
+                            }
+                            delay(loopDelay)
                         }
 
-                        val stillShowingArrows = ArcMoveStateHolder.currentState.let {
-                            it.latestResult != null && it.latestResult.candidates.isNotEmpty()
+                        AssistMode.ON_DEMAND_CLOCK -> {
+                            val now = SystemClock.elapsedRealtime()
+                            val arrowsVisible = stickyArrows.hasActiveArrows &&
+                                state.latestResult != null &&
+                                state.latestResult.candidates.isNotEmpty()
+
+                            // Sticky Arrows watcher in Mode 2: arrows stay solid until a valid
+                            // DIFFERENT FEN is confirmed stable across >= 2 consecutive frames
+                            // (NO premature auto-hide timer!).
+                            if (!isOneShotScanRunning && arrowsVisible) {
+                                watchStickyArrowsForConfirmedMove(
+                                    calibration = calibration,
+                                    playerSide = state.playerSide,
+                                    isMode1 = false
+                                )
+                            }
+
+                            // Optional Mode 2 clock OCR trigger at 1 FPS when clock ROI exists.
+                            val clockRect = calibration.clockRect
+                            if (!isOneShotScanRunning &&
+                                clockRect != null &&
+                                now - lastClockPollMs >= MODE2_CLOCK_OCR_INTERVAL_MS
+                            ) {
+                                lastClockPollMs = now
+                                runMode2ClockCheck(
+                                    calibration = calibration,
+                                    clockRect = clockRect,
+                                    thresholdSeconds = state.clockThresholdSeconds
+                                )
+                            }
+
+                            val stillShowingArrows = ArcMoveStateHolder.currentState.let {
+                                it.latestResult != null && it.latestResult.candidates.isNotEmpty()
+                            }
+                            delay(if (stillShowingArrows) ARROW_WATCH_INTERVAL_MS else MODE2_LOOP_TICK_MS)
                         }
-                        delay(if (stillShowingArrows) ARROW_WATCH_INTERVAL_MS else MODE2_LOOP_TICK_MS)
                     }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    Log.e(TAG, "Isolated monitor loop error (continuing cleanly): ${e.message}")
+                    delay(ERROR_RECOVERY_DELAY_MS)
                 }
             }
         }
     }
 
     /**
-     * Zero-flicker Mode 1 step:
-     * - Stage 1 (when arrows are visible): watches raw board frames WITHOUT hiding arrows.
-     *   If board pixels are static, arrows stay 100% solid with zero blinking.
-     *   The instant the player moves a piece, clears arrows immediately so Stage 2 reads clean frames.
-     * - Stage 2 (when arrows are hidden/cleared): captures clean board frames, runs 2-frame debounce
-     *   + Stockfish when turn enters [playerSide], then baselines Stage 1.
+     * Watches raw 8x8 ROI frames WITHOUT hiding arrows while board is static (zero flicker).
+     * When strict 8x8 ROI pixel diff signals a possible change, confirms via clean 2-frame
+     * FEN stability ([StickyArrowStateMachine]) before clearing arrows — so 1-frame flickers,
+     * finger taps, or half-animated slides NEVER erase sticky arrows prematurely.
+     *
+     * Returns `true` if arrows were cleared because a valid new board position was confirmed.
      */
-    private suspend fun runTurnBasedStep(
+    private suspend fun watchStickyArrowsForConfirmedMove(
         calibration: BoardCalibration,
         playerSide: PlayerSide,
-        activeMode: AssistMode,
+        isMode1: Boolean
+    ): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        val elapsedSinceShown = now - arrowsShownAtMs
+        if (!arrowsBaselineReady) {
+            val freshFrameReady = captureManager.frameSequence >= arrowsShownFrameSeq + 2L
+            if (elapsedSinceShown < ARROW_RENDER_SETTLE_MS ||
+                (!freshFrameReady && elapsedSinceShown < ARROW_BASELINE_MAX_WAIT_MS)
+            ) {
+                return false
+            }
+        }
+
+        val rawCrops = captureBoardRawNoHide(calibration, includeClock = false) ?: return false
+        val rawBitmap = rawCrops.boardBitmap
+        if (rawBitmap == null) {
+            rawCrops.recycleAll()
+            return false
+        }
+
+        val pixelChanged = try {
+            if (!arrowsBaselineReady) {
+                visibleArrowDiffGate.setBaseline(rawBitmap)
+                arrowsBaselineReady = true
+                false
+            } else {
+                visibleArrowDiffGate.hasSignificantChange(rawBitmap)
+            }
+        } finally {
+            rawCrops.recycleAll()
+        }
+
+        if (!pixelChanged) {
+            return false
+        }
+
+        // Strict 8x8 ROI detected pixel activity — hide arrows ONCE and hold them hidden across
+        // confirmation samples (NEVER toggle hide->show->hide->show between frames!).
+        // When a valid DIFFERENT board FEN is confirmed across >= 2 consecutive clean frames:
+        //   1. Clear `latestResult` BEFORE releasing `arrowsTemporarilyHidden = false` (ZERO blink!)
+        //   2. Sync Mode 1's `boardStateTracker` immediately so old arrows NEVER reappear after a move.
+        var confirmedCleared = false
+        var lastConfirmedMatrix: Array<Array<PieceType>>? = null
+        var sawPendingDifferent = false
+
+        captureMutex.withLock {
+            ArcMoveStateHolder.setArrowsTemporarilyHidden(true)
+            try {
+                // Give Main thread + SurfaceFlinger enough VSync time to composite an arrow-free frame.
+                delay(ANTI_OCCLUSION_POST_HIDE_SETTLE_MS)
+
+                for (checkIdx in 0 until STICKY_CONFIRM_MAX_SAMPLES) {
+                    if (checkIdx > 0) {
+                        delay(STABILIZING_RETRY_INTERVAL_MS)
+                    }
+                    val seqBefore = captureManager.frameSequence
+                    captureManager.requestFreshFrame()
+                    waitForFreshCaptureFrame(seqBefore, ANTI_OCCLUSION_EXTRA_MAX_MS)
+
+                    val cleanCrops = captureManager.captureCrops(
+                        boardRect = calibration.boardRect,
+                        clockRect = null,
+                        calibrationScreenWidth = calibration.screenWidth,
+                        calibrationScreenHeight = calibration.screenHeight
+                    ) ?: continue
+                    val cleanBitmap = cleanCrops.boardBitmap
+                    if (cleanBitmap == null) {
+                        cleanCrops.recycleAll()
+                        continue
+                    }
+
+                    var currentMatrix: Array<Array<PieceType>>? = null
+                    val observedFen = try {
+                        val matrix = pieceClassifier.classifyBoard(cleanBitmap, playerSide)
+                        currentMatrix = matrix
+                        val probe = BoardStateTracker(requiredStableFrames = 1)
+                        probe.setDefaultActiveColorIfEmpty(playerSide)
+                        when (val r = probe.onFrame(matrix)) {
+                            is BoardUpdateResult.Updated -> r.fen
+                            is BoardUpdateResult.Unchanged -> r.fen
+                            else -> null
+                        }
+                    } finally {
+                        cleanCrops.recycleAll()
+                    }
+
+                    when (stickyArrows.onObservedFen(observedFen)) {
+                        is StickyArrowDecision.ClearForConfirmedChange -> {
+                            Log.d(TAG, "Confirmed stable >=2-frame FEN change; clearing Sticky Arrows without flicker.")
+                            arrowsBaselineReady = false
+                            visibleArrowDiffGate.reset()
+                            cleanBoardDiffGate.reset()
+                            // Clear latestResult BEFORE finally restores arrowsTemporarilyHidden=false!
+                            ArcMoveStateHolder.setLatestResult(null)
+                            if (!isMode1) {
+                                ArcMoveStateHolder.setOverlayStatus(OverlayStatus.READY)
+                            }
+                            lastConfirmedMatrix = currentMatrix
+                            confirmedCleared = true
+                            break
+                        }
+
+                        is StickyArrowDecision.KeepSticky -> {
+                            // Fast exit on false alarm (board identical to displayed FEN); otherwise
+                            // stay hidden through remaining samples so a sliding move never blinks.
+                            val displayedPlacement = FenSanityValidator.extractBoardPlacement(
+                                stickyArrows.activeResult?.fen
+                            )
+                            val observedPlacement = FenSanityValidator.extractBoardPlacement(observedFen)
+                            if (observedPlacement != null &&
+                                observedPlacement == displayedPlacement &&
+                                !sawPendingDifferent
+                            ) {
+                                break
+                            }
+                            sawPendingDifferent = true
+                        }
+
+                        is StickyArrowDecision.NoArrowsActive -> {
+                            confirmedCleared = true
+                            break
+                        }
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } finally {
+                ArcMoveStateHolder.setArrowsTemporarilyHidden(false)
+            }
+        }
+
+        if (confirmedCleared) {
+            if (isMode1 && lastConfirmedMatrix != null) {
+                val syncedMatrix = lastConfirmedMatrix!!
+                boardStateTracker.onFrame(syncedMatrix)
+                val synced = boardStateTracker.onFrame(syncedMatrix)
+                if (synced is BoardUpdateResult.Updated && synced.activeColor != playerSide) {
+                    lastAnalyzedFen = null
+                    ArcMoveStateHolder.setOverlayStatus(OverlayStatus.READY)
+                }
+            }
+            return true
+        }
+
+        // Board confirmed unchanged -> wait for restored arrows to settle and re-anchor diff baseline.
+        val seqAfterRestore = captureManager.frameSequence
+        waitForNextFrameAfter(
+            previousSeq = seqAfterRestore,
+            minWaitMs = ARROW_RENDER_SETTLE_MS,
+            maxWaitMs = ARROW_BASELINE_MAX_WAIT_MS
+        )
+        captureBoardRawNoHide(calibration, includeClock = false)?.let { reanchor ->
+            try {
+                reanchor.boardBitmap?.let { visibleArrowDiffGate.setBaseline(it) }
+            } finally {
+                reanchor.recycleAll()
+            }
+        }
+
+        return false
+    }
+
+    /**
+     * Mode 1 (Auto-Detect) step:
+     * - Stage 1 (arrows visible): Sticky Arrows watcher (only clears on confirmed >=2-frame FEN change).
+     * - Stage 2 (no arrows): captures clean 8x8 ROI, runs 2-frame debounce + FEN sanity check +
+     *   auto-retry 2x + Stockfish MultiPV=3 on player turn.
+     */
+    private suspend fun runMode1Step(
+        calibration: BoardCalibration,
+        playerSide: PlayerSide,
         forceClassify: Boolean
     ): Boolean {
         if (!pieceClassifier.isReady) {
             if (!hasShownTemplateHint) {
                 hasShownTemplateHint = true
+                ArcMoveStateHolder.setOverlayStatus(OverlayStatus.BOARD_UNREADABLE, "Pelajari Papan Awal dulu")
                 showToast(getString(R.string.toast_learn_board_needed))
             }
             return true
         }
 
         val currentState = ArcMoveStateHolder.currentState
-        val arrowsAreVisible = currentState.isAnalysisEnabled &&
+        val arrowsAreVisible = stickyArrows.hasActiveArrows &&
+            currentState.isAnalysisEnabled &&
             currentState.latestResult != null &&
             currentState.latestResult.candidates.isNotEmpty()
 
-        // STAGE 1: Zero-flicker watch while arrows are displayed.
+        // STAGE 1: Sticky Arrows watch while recommendations are displayed.
         if (arrowsAreVisible && !forceClassify) {
             lastStepWasStabilizing = false
-            val now = SystemClock.elapsedRealtime()
-            val elapsedSinceShown = now - mode1ArrowsShownAtMs
-            if (!mode1ArrowsBaselineReady) {
-                // Wait until ArrowOverlayView has drawn AND ScreenCaptureManager has decoded at
-                // least one fresh frame AFTER arrows became visible (so baseline NEVER captures a
-                // stale pre-arrow frame that would make the arrows trigger their own clear/blink).
-                val freshFrameReady = captureManager.frameSequence > mode1ArrowsShownFrameSeq
-                if (elapsedSinceShown < ARROW_RENDER_SETTLE_MS ||
-                    (!freshFrameReady && elapsedSinceShown < ARROW_BASELINE_MAX_WAIT_MS)
-                ) {
-                    return false
-                }
-            }
-
-            val rawCrops = captureBoardRawNoHide(calibration, includeClock = false) ?: return false
-            val rawBitmap = rawCrops.boardBitmap
-            if (rawBitmap == null) {
-                rawCrops.recycleAll()
-                return false
-            }
-
-            val boardChanged = try {
-                if (!mode1ArrowsBaselineReady) {
-                    mode1VisibleArrowDiffGate.setBaseline(rawBitmap)
-                    mode1ArrowsBaselineReady = true
-                    false
-                } else {
-                    mode1VisibleArrowDiffGate.hasSignificantChange(rawBitmap)
-                }
-            } finally {
-                rawCrops.recycleAll()
-            }
-
-            if (!boardChanged) {
-                // Board + arrows are completely static -> keep arrows rock-solid (zero flicker!).
-                return false
-            }
-
-            // Player (or opponent) moved on the board! Clear old arrows immediately and wait for a
-            // fresh post-move frame before Stage 2 classifies.
-            // Keep `lastAnalyzedFen` intact so if the user is mid-tap/mid-animation and Stage 2
-            // temporarily sees Unchanged, old arrows will NEVER re-flash back on screen.
-            Log.d(TAG, "Mode 1 detected move while arrows visible; clearing arrows for clean scan.")
-            val seqBeforeClear = captureManager.frameSequence
-            mode1ArrowsBaselineReady = false
-            ArcMoveStateHolder.setLatestResult(null)
-            cleanBoardDiffGate.reset()
-            waitForNextFrameAfter(
-                previousSeq = seqBeforeClear,
-                minWaitMs = MOVE_ANIMATION_SETTLE_MS,
-                maxWaitMs = MOVE_ANIMATION_MAX_WAIT_MS
+            val cleared = watchStickyArrowsForConfirmedMove(
+                calibration = calibration,
+                playerSide = playerSide,
+                isMode1 = true
             )
-            return true
+            return cleared
         }
 
-        // STAGE 2: Arrows are cleared (or forced scan) -> capture clean board & classify.
+        // STAGE 2: Capture clean 8x8 board & classify.
         val crops = captureBoardCleanly(calibration, includeClock = false) ?: return true
         val boardBitmap = crops.boardBitmap
         if (boardBitmap == null) {
@@ -493,7 +736,6 @@ class ScreenCaptureService : Service() {
                 return false
             }
 
-            // Auto-detect orientation (WHITE vs BLACK) when a starting board appears (e.g., new online match).
             val detectedStartSide = adaptiveClassifier.detectStartingBoardOrientation(boardBitmap)
             if (detectedStartSide != null && detectedStartSide != effectiveSide) {
                 effectiveSide = detectedStartSide
@@ -514,10 +756,8 @@ class ScreenCaptureService : Service() {
             is BoardUpdateResult.Rejected -> {
                 lastStepWasStabilizing = false
                 consecutiveRejectedFrames++
-                Log.d(TAG, "Turn-based ($activeMode) frame rejected (#$consecutiveRejectedFrames): ${updateResult.reason}")
+                Log.d(TAG, "Mode 1 frame rejected (#$consecutiveRejectedFrames): ${updateResult.reason}")
 
-                // When the board shifts vertically (e.g., Bot screen -> Online match screen),
-                // try auto-relocation once after 3 rejects.
                 if (consecutiveRejectedFrames == AUTO_RELOCATE_REJECT_THRESHOLD) {
                     val relocated = tryAutoRelocateBoard(calibration, effectiveSide)
                     if (relocated) {
@@ -525,40 +765,28 @@ class ScreenCaptureService : Service() {
                     }
                 }
 
-                if (consecutiveRejectedFrames >= REJECT_HINT_THRESHOLD && !hasShownRejectHint) {
-                    hasShownRejectHint = true
-                    showToast("Deteksi papan gagal: ${updateResult.reason}")
+                if (consecutiveRejectedFrames >= REJECT_HINT_THRESHOLD) {
+                    ArcMoveStateHolder.setOverlayStatus(OverlayStatus.BOARD_UNREADABLE)
                 }
 
-                // If an active match was already underway (at least 1 move observed) and the board
-                // suddenly becomes obscured/invalid for 4 consecutive frames (~1s, e.g., Game Over
-                // modal covering the board on Chess.com / Lichess), cleanly release MediaProjection &
-                // VirtualDisplay and stop Mode 3 gestures so the OS compositor stays 100% responsive.
-                if (movesObservedThisSession >= 1 &&
-                    consecutiveRejectedFrames >= GAME_OVER_MODAL_REJECT_THRESHOLD
-                ) {
-                    handleGameOverSafeStop("Pertandingan selesai — analisis dijeda otomatis.")
-                    return false
-                }
-
-                // After 4 consecutive rejects before any move, stop bypassing PixelDiffGate so CPU
-                // drops to ~0% until the user opens a clean chess board.
+                // Never kill ScreenCaptureService mid-game on transient board occlusion; back off gently.
                 consecutiveRejectedFrames < REJECT_IDLE_BACKOFF_THRESHOLD
             }
 
             is BoardUpdateResult.Stabilizing -> {
                 lastStepWasStabilizing = true
                 consecutiveRejectedFrames = 0
-                hasShownRejectHint = false
+                ArcMoveStateHolder.setOverlayStatus(OverlayStatus.SCANNING)
                 true
             }
 
             is BoardUpdateResult.Unchanged -> {
                 lastStepWasStabilizing = false
                 consecutiveRejectedFrames = 0
-                hasShownRejectHint = false
                 if (updateResult.activeColor == effectiveSide && updateResult.fen != lastAnalyzedFen) {
-                    analyzeAndPublishTurnMove(updateResult.fen, calibration, effectiveSide, activeMode)
+                    analyzeAndPublishMode1WithRetry(updateResult.fen, calibration, effectiveSide)
+                } else if (ArcMoveStateHolder.currentState.overlayStatus != OverlayStatus.READY) {
+                    ArcMoveStateHolder.setOverlayStatus(OverlayStatus.READY)
                 }
                 false
             }
@@ -566,90 +794,68 @@ class ScreenCaptureService : Service() {
             is BoardUpdateResult.Updated -> {
                 lastStepWasStabilizing = false
                 consecutiveRejectedFrames = 0
-                hasShownRejectHint = false
-                if (!updateResult.isStartingPosition) {
-                    movesObservedThisSession++
-                }
-                Log.d(
-                    TAG,
-                    "Turn-based ($activeMode) stable FEN updated (turn=${updateResult.activeColor}, player=$effectiveSide): ${updateResult.fen}"
-                )
                 if (updateResult.activeColor == effectiveSide) {
-                    analyzeAndPublishTurnMove(updateResult.fen, calibration, effectiveSide, activeMode)
+                    analyzeAndPublishMode1WithRetry(updateResult.fen, calibration, effectiveSide)
                 } else {
                     lastAnalyzedFen = null
-                    mode1ArrowsBaselineReady = false
-                    ArcMoveAccessibilityService.cancelPendingGestureOnly()
-                    ArcMoveAccessibilityService.resetLastExecutedFen()
+                    arrowsBaselineReady = false
+                    stickyArrows.forceReset()
                     ArcMoveStateHolder.setLatestResult(null)
+                    ArcMoveStateHolder.setOverlayStatus(OverlayStatus.READY)
                 }
                 false
             }
         }
     }
 
-    private suspend fun analyzeAndPublishTurnMove(
-        fen: String,
+    /**
+     * Validates FEN sanity and runs Stockfish with up to 2 automatic retries (300ms delay)
+     * if Stockfish returns `bestmove (none)` or if the captured frame was mid-animation.
+     */
+    private suspend fun analyzeAndPublishMode1WithRetry(
+        initialFen: String,
         calibration: BoardCalibration,
-        playerSide: PlayerSide,
-        expectedMode: AssistMode
+        playerSide: PlayerSide
     ) {
-        val moveTimeMs = ArcMoveStateHolder.currentState.speedPreset.moveTimeMs
-        val analysis = stockfishEngine.analyzeFen(fen, moveTimeMs)
-        val liveState = ArcMoveStateHolder.currentState
-        // Always mark this FEN as analyzed (including checkmate/stalemate with 0 legal moves)
-        // so Game Over positions never trigger an infinite Stockfish re-analysis loop.
-        lastAnalyzedFen = fen
-
-        if (analysis.candidates.isNotEmpty() &&
-            liveState.isAnalysisEnabled &&
-            liveState.activeMode == expectedMode
-        ) {
-            mode1ArrowsBaselineReady = false
-            mode1ArrowsShownAtMs = SystemClock.elapsedRealtime()
-            mode1ArrowsShownFrameSeq = captureManager.frameSequence
-            ArcMoveStateHolder.setLatestResult(analysis)
-
-            if (expectedMode == AssistMode.AUTO_MOVE && !liveState.isAutoMovePaused) {
-                val rank1 = analysis.candidates.first()
-                val gestureConfig = prefsManager.loadHumanizedGestureConfig()
-                ArcMoveAccessibilityService.scheduleMove(
-                    fen = fen,
-                    uciMove = rank1.uciMove,
-                    calibration = calibration,
-                    playerSide = playerSide,
-                    config = gestureConfig
-                )
+        var candidateFen = initialFen
+        for (retry in 0..MAX_SMART_SCAN_RETRIES) {
+            if (retry > 0) {
+                delay(SMART_RETRY_DELAY_MS)
+                val reReadFen = captureSingleValidatedFen(calibration, playerSide)
+                if (reReadFen != null) {
+                    candidateFen = reReadFen
+                }
             }
-        } else if (analysis.candidates.isEmpty()) {
-            Log.i(TAG, "Stockfish returned no legal moves (checkmate/stalemate) for $expectedMode FEN: $fen")
-            mode1ArrowsBaselineReady = false
-            ArcMoveStateHolder.setLatestResult(null)
-            // When Stockfish confirms 0 legal moves (checkmate/stalemate) on a live board,
-            // release VirtualDisplay & stop Mode 3 cleanly before Game Over animations kick in.
-            val engineErr = stockfishEngine.lastError.value.orEmpty()
-            val isTerminalPosition = engineErr.contains("Tidak ada langkah legal", ignoreCase = true) ||
-                engineErr.isBlank()
-            if (isTerminalPosition && liveState.isAnalysisEnabled) {
-                handleGameOverSafeStop("Pertandingan selesai (Skakmat/Remis) — analisis dihentikan otomatis.")
+
+            if (FenSanityValidator.validate(candidateFen, expectedTurn = playerSide) !is FenValidationResult.Valid) {
+                continue
+            }
+
+            ArcMoveStateHolder.setOverlayStatus(OverlayStatus.ANALYZING)
+            val moveTimeMs = ArcMoveStateHolder.currentState.speedPreset.moveTimeMs
+            val analysis = stockfishEngine.analyzeFen(candidateFen, moveTimeMs)
+            val liveState = ArcMoveStateHolder.currentState
+
+            if (analysis.candidates.isNotEmpty() &&
+                liveState.isAnalysisEnabled &&
+                liveState.activeMode == AssistMode.EVERY_TURN
+            ) {
+                lastAnalyzedFen = candidateFen
+                arrowsBaselineReady = false
+                arrowsShownAtMs = SystemClock.elapsedRealtime()
+                arrowsShownFrameSeq = captureManager.frameSequence
+                stickyArrows.onArrowsDisplayed(analysis)
+                ArcMoveStateHolder.setLatestResult(analysis)
+                return
             }
         }
-    }
 
-    /**
-     * Immediately stops Mode 3 gestures, clears the arrow overlay (setting it GONE), and releases
-     * MediaProjection / VirtualDisplay / ImageReader when a match finishes so Chrome Game Over
-     * animations & modals never contend with SurfaceFlinger or InputDispatcher.
-     */
-    private suspend fun handleGameOverSafeStop(toastMessage: String) {
-        Log.i(TAG, "Game Over safe-stop triggered: $toastMessage")
-        ArcMoveAccessibilityService.cancelAllGesturesInstant()
-        mode1ArrowsBaselineReady = false
-        lastAnalyzedFen = null
+        // All retries exhausted without legal moves (e.g. checkmate/stalemate or unreadable board).
+        lastAnalyzedFen = candidateFen
+        arrowsBaselineReady = false
+        stickyArrows.forceReset()
         ArcMoveStateHolder.setLatestResult(null)
-        ArcMoveStateHolder.setAnalysisEnabled(false)
-        showToast(toastMessage)
-        stopSelf()
+        ArcMoveStateHolder.setOverlayStatus(OverlayStatus.BOARD_UNREADABLE)
     }
 
     private suspend fun runMode2ClockCheck(
@@ -657,7 +863,7 @@ class ScreenCaptureService : Service() {
         clockRect: Rect,
         thresholdSeconds: Int
     ) {
-        if (!pieceClassifier.isReady) return
+        if (!pieceClassifier.isReady || isOneShotScanRunning) return
 
         val crops = captureMutex.withLock {
             captureManager.captureCrops(
@@ -686,7 +892,11 @@ class ScreenCaptureService : Service() {
             val cooldownElapsed = now - lastMode2ClockTriggerMs >= MODE2_AUTO_TRIGGER_COOLDOWN_MS
             val arrowsCurrentlyHidden = ArcMoveStateHolder.currentState.latestResult == null
 
-            if (remainingSeconds <= thresholdSeconds && arrowsCurrentlyHidden && cooldownElapsed) {
+            if (remainingSeconds <= thresholdSeconds &&
+                arrowsCurrentlyHidden &&
+                cooldownElapsed &&
+                !isOneShotScanRunning
+            ) {
                 lastMode2ClockTriggerMs = now
                 performOneShotScan(triggerReason = "Jam ${remainingSeconds}d")
             }
@@ -694,186 +904,313 @@ class ScreenCaptureService : Service() {
     }
 
     /**
-     * Zero-flicker Mode 2 move completion watcher: compares raw frames WITHOUT hiding arrows.
-     */
-    private suspend fun checkMode2MoveCompletionWithoutFlicker(calibration: BoardCalibration) {
-        val crops = captureBoardRawNoHide(calibration, includeClock = false) ?: return
-        val boardBitmap = crops.boardBitmap
-        if (boardBitmap == null) {
-            crops.recycleAll()
-            return
-        }
-
-        val moved = try {
-            mode2VisibleArrowDiffGate.hasSignificantChange(boardBitmap)
-        } finally {
-            crops.recycleAll()
-        }
-
-        if (moved) {
-            Log.d(TAG, "Mode 2 board change detected after arrows shown; clearing arrows.")
-            mode2AutoHideJob?.cancel()
-            ArcMoveStateHolder.setLatestResult(null)
-        }
-    }
-
-    /**
-     * One-shot board capture + classification + Stockfish analysis for Mode 2
-     * (manual "Pindai Sekarang" / bubble tap or automatic clock threshold trigger).
+     * Mode 2 (Manual Scan) Force Reset pipeline:
+     * - Immediately clears old arrows, resets tracker history, and waits for a fresh post-clear frame.
+     * - Auto-retries capture + FEN validation + Stockfish up to **2 times** (300ms delay) on invalid
+     *   FEN or `bestmove (none)`.
+     * - Displays **Sticky Arrows** (no premature auto-hide timer!) with baseline locked after >=2 fresh frames.
      */
     private suspend fun performOneShotScan(triggerReason: String) {
-        if (isOneShotScanRunning) return
         isOneShotScanRunning = true
         try {
+            val seqBeforeReset = captureManager.frameSequence
+            lastAnalyzedFen = null
+            boardStateTracker.clear()
+            stickyArrows.forceReset()
+            visibleArrowDiffGate.reset()
+            arrowsBaselineReady = false
+            ArcMoveStateHolder.setLatestResult(null)
+            ArcMoveStateHolder.setOverlayStatus(OverlayStatus.SCANNING)
+
             val state = ArcMoveStateHolder.currentState
-            val calibration = state.calibration
+            val initialCal = state.calibration
                 ?: prefsManager.loadCalibration()?.also { ArcMoveStateHolder.setCalibration(it) }
 
-            if (calibration == null) {
+            if (initialCal == null) {
+                ArcMoveStateHolder.setOverlayStatus(OverlayStatus.READY)
                 showToast(getString(R.string.toast_calibrate_first))
                 return
             }
+            var activeCal: BoardCalibration = initialCal
 
             if (!pieceClassifier.isReady) {
+                ArcMoveStateHolder.setOverlayStatus(OverlayStatus.BOARD_UNREADABLE, "Pelajari Papan Awal dulu")
                 showToast(getString(R.string.toast_learn_board_needed))
                 return
             }
 
             waitForFirstFrame()
+            waitForNextFrameAfter(
+                previousSeq = seqBeforeReset,
+                minWaitMs = POST_POPUP_CLOSE_DELAY_MS,
+                maxWaitMs = ARROW_BASELINE_MAX_WAIT_MS
+            )
 
-            var stableFen: String? = null
-            var stableMatrix: Array<Array<PieceType>>? = null
-            var lastRejectReason: String? = null
-            var activeCal: BoardCalibration = calibration
             var effectiveSide = state.playerSide
+            var lastRejectReason: String? = null
 
-            for (attempt in 0 until 4) {
-                val crops = captureBoardCleanly(activeCal, includeClock = false)
-                val boardBitmap = crops?.boardBitmap
-                if (crops == null || boardBitmap == null) {
-                    crops?.recycleAll()
-                    lastRejectReason = "Frame layar belum siap"
-                    delay(120L)
-                    continue
+            // Smart Auto-Retry: up to 2 automatic retries (3 total full attempts, 300ms apart)
+            // if a frame is mid-animation, invalid FEN, or Stockfish returns `bestmove (none)`.
+            for (retryAttempt in 0..MAX_SMART_SCAN_RETRIES) {
+                if (retryAttempt > 0) {
+                    ArcMoveStateHolder.setOverlayStatus(OverlayStatus.SCANNING)
+                    delay(SMART_RETRY_DELAY_MS)
+                    boardStateTracker.clear()
                 }
 
-                var currentMatrix: Array<Array<PieceType>>? = null
-                val result = try {
-                    val detectedStartSide = adaptiveClassifier.detectStartingBoardOrientation(boardBitmap)
-                    if (detectedStartSide != null && detectedStartSide != effectiveSide) {
-                        effectiveSide = detectedStartSide
-                        prefsManager.savePlayerSide(detectedStartSide)
-                        ArcMoveStateHolder.setPlayerSide(detectedStartSide)
-                    }
-                    boardStateTracker.setDefaultActiveColorIfEmpty(effectiveSide)
-                    val matrix = pieceClassifier.classifyBoard(boardBitmap, effectiveSide)
-                    currentMatrix = matrix
-                    boardStateTracker.onFrame(matrix)
-                } finally {
-                    crops.recycleAll()
-                }
+                var stableFen: String? = null
+                var stableMatrix: Array<Array<PieceType>>? = null
 
-                when (result) {
-                    is BoardUpdateResult.Updated -> {
-                        stableFen = result.fen
-                        stableMatrix = currentMatrix
-                        break
+                for (frameIdx in 0 until 4) {
+                    val crops = captureBoardCleanly(activeCal, includeClock = false)
+                    val boardBitmap = crops?.boardBitmap
+                    if (crops == null || boardBitmap == null) {
+                        crops?.recycleAll()
+                        lastRejectReason = "Frame layar belum siap"
+                        delay(120L)
+                        continue
                     }
-                    is BoardUpdateResult.Unchanged -> {
-                        stableFen = result.fen
-                        stableMatrix = currentMatrix
-                        break
+
+                    var currentMatrix: Array<Array<PieceType>>? = null
+                    val result = try {
+                        val detectedStartSide = adaptiveClassifier.detectStartingBoardOrientation(boardBitmap)
+                        if (detectedStartSide != null && detectedStartSide != effectiveSide) {
+                            effectiveSide = detectedStartSide
+                            prefsManager.savePlayerSide(detectedStartSide)
+                            ArcMoveStateHolder.setPlayerSide(detectedStartSide)
+                        }
+                        boardStateTracker.setDefaultActiveColorIfEmpty(effectiveSide)
+                        val matrix = pieceClassifier.classifyBoard(boardBitmap, effectiveSide)
+                        currentMatrix = matrix
+                        boardStateTracker.onFrame(matrix)
+                    } finally {
+                        crops.recycleAll()
                     }
-                    is BoardUpdateResult.Stabilizing -> {
-                        delay(STABILIZING_RETRY_INTERVAL_MS)
-                    }
-                    is BoardUpdateResult.Rejected -> {
-                        lastRejectReason = result.reason
-                        Log.d(TAG, "One-shot scan ($triggerReason) attempt $attempt rejected: ${result.reason}")
-                        // On first rejection, check if the board shifted vertically (e.g., online match layout).
-                        if (attempt == 0 && tryAutoRelocateBoard(activeCal, effectiveSide)) {
-                            activeCal = ArcMoveStateHolder.currentState.calibration ?: activeCal
-                        } else {
+
+                    when (result) {
+                        is BoardUpdateResult.Updated -> {
+                            stableFen = result.fen
+                            stableMatrix = currentMatrix
+                            break
+                        }
+                        is BoardUpdateResult.Unchanged -> {
+                            stableFen = result.fen
+                            stableMatrix = currentMatrix
+                            break
+                        }
+                        is BoardUpdateResult.Stabilizing -> {
                             delay(STABILIZING_RETRY_INTERVAL_MS)
+                        }
+                        is BoardUpdateResult.Rejected -> {
+                            lastRejectReason = result.reason
+                            Log.d(TAG, "Mode 2 scan ($triggerReason) attempt $retryAttempt/$frameIdx rejected: ${result.reason}")
+                            if (retryAttempt == 0 && frameIdx == 0 && tryAutoRelocateBoard(activeCal, effectiveSide)) {
+                                activeCal = ArcMoveStateHolder.currentState.calibration ?: activeCal
+                            } else {
+                                delay(STABILIZING_RETRY_INTERVAL_MS)
+                            }
                         }
                     }
                 }
-            }
 
-            if (stableFen == null || stableMatrix == null) {
-                val detail = lastRejectReason?.let { " ($it)" }.orEmpty()
-                showToast("${getString(R.string.toast_scan_invalid_board)}$detail")
-                return
-            }
-
-            // Only force activeColor to effectiveSide if doing so does not leave the opponent's king
-            // illegally in check (which would crash Stockfish).
-            val opponentSide = if (effectiveSide == PlayerSide.WHITE) PlayerSide.BLACK else PlayerSide.WHITE
-            val opponentInCheck = BoardStateTracker.isKingAttacked(stableMatrix, opponentSide)
-            val fenToAnalyze = if (opponentInCheck) {
-                stableFen
-            } else {
-                forceFenActiveColor(stableFen, effectiveSide)
-            }
-
-            val moveTimeMs = ArcMoveStateHolder.currentState.speedPreset.moveTimeMs
-            val analysis = stockfishEngine.analyzeFen(fenToAnalyze, moveTimeMs)
-            if (analysis.candidates.isEmpty()) {
-                showToast(stockfishEngine.lastError.value ?: getString(R.string.toast_scan_no_moves))
-                return
-            }
-
-            val seqBeforeArrows = captureManager.frameSequence
-            mode2ArrowsShownAtMs = SystemClock.elapsedRealtime()
-            ArcMoveStateHolder.setLatestResult(analysis)
-            ArcMoveStateHolder.setAnalysisEnabled(true)
-
-            // Wait for arrows to draw AND at least one fresh decoded frame before locking baseline.
-            waitForNextFrameAfter(
-                previousSeq = seqBeforeArrows,
-                minWaitMs = ARROW_RENDER_SETTLE_MS,
-                maxWaitMs = ARROW_BASELINE_MAX_WAIT_MS
-            )
-            captureBoardRawNoHide(calibration, includeClock = false)?.let { baseline ->
-                try {
-                    baseline.boardBitmap?.let { mode2VisibleArrowDiffGate.setBaseline(it) }
-                } finally {
-                    baseline.recycleAll()
+                if (stableFen == null || stableMatrix == null) {
+                    continue
                 }
-            }
-            mode2ArrowsShownAtMs = SystemClock.elapsedRealtime()
 
-            if (ArcMoveStateHolder.currentState.activeMode == AssistMode.ON_DEMAND_CLOCK) {
-                mode2AutoHideJob?.cancel()
-                mode2AutoHideJob = serviceScope.launch {
-                    delay(MODE2_AUTO_HIDE_TIMEOUT_MS)
-                    if (ArcMoveStateHolder.currentState.activeMode == AssistMode.ON_DEMAND_CLOCK) {
-                        ArcMoveStateHolder.setLatestResult(null)
+                val opponentSide = if (effectiveSide == PlayerSide.WHITE) PlayerSide.BLACK else PlayerSide.WHITE
+                val opponentInCheck = BoardStateTracker.isKingAttacked(stableMatrix, opponentSide)
+                val fenToAnalyze = if (opponentInCheck) {
+                    stableFen
+                } else {
+                    forceFenActiveColor(stableFen, effectiveSide)
+                }
+
+                when (val sanity = FenSanityValidator.validate(fenToAnalyze)) {
+                    is FenValidationResult.Invalid -> {
+                        lastRejectReason = sanity.reason
+                        continue
+                    }
+                    is FenValidationResult.Valid -> Unit
+                }
+
+                ArcMoveStateHolder.setOverlayStatus(OverlayStatus.ANALYZING)
+                val moveTimeMs = ArcMoveStateHolder.currentState.speedPreset.moveTimeMs
+                val analysis = stockfishEngine.analyzeFen(fenToAnalyze, moveTimeMs)
+                if (analysis.candidates.isEmpty()) {
+                    lastRejectReason = stockfishEngine.lastError.value ?: getString(R.string.toast_scan_no_moves)
+                    continue
+                }
+
+                // Publish Sticky Arrows!
+                val seqBeforeArrows = captureManager.frameSequence
+                arrowsShownAtMs = SystemClock.elapsedRealtime()
+                arrowsShownFrameSeq = seqBeforeArrows
+                arrowsBaselineReady = false
+                stickyArrows.onArrowsDisplayed(analysis)
+                ArcMoveStateHolder.setAnalysisEnabled(true)
+                ArcMoveStateHolder.setLatestResult(analysis)
+
+                // Wait until arrows are composited (>= 2 fresh decoded frames) before locking ROI baseline.
+                waitForNextFrameAfter(
+                    previousSeq = seqBeforeArrows + 1L,
+                    minWaitMs = ARROW_RENDER_SETTLE_MS,
+                    maxWaitMs = ARROW_BASELINE_MAX_WAIT_MS
+                )
+                captureBoardRawNoHide(activeCal, includeClock = false)?.let { baseline ->
+                    try {
+                        baseline.boardBitmap?.let {
+                            visibleArrowDiffGate.setBaseline(it)
+                            arrowsBaselineReady = true
+                        }
+                    } finally {
+                        baseline.recycleAll()
                     }
                 }
+                arrowsShownAtMs = SystemClock.elapsedRealtime()
+                return
             }
+
+            // Exhausted all 3 attempts (initial + 2 auto-retries).
+            ArcMoveStateHolder.setOverlayStatus(OverlayStatus.BOARD_UNREADABLE)
+            val detail = lastRejectReason?.let { " ($it)" }.orEmpty()
+            showToast("${getString(R.string.toast_scan_invalid_board)}$detail")
         } finally {
             isOneShotScanRunning = false
         }
     }
 
+    /**
+     * Hardened Auto-Calibration (up to 3 attempts, 300ms apart) specifically tuned for
+     * Chess.com on Firefox Android (all web themes + top/bottom Firefox address bar offsets).
+     * Strictly validates geometry (`0.92 <= w/h <= 1.08`, width >= 55% of screen width).
+     */
+    private suspend fun performAutoCalibrationWithRetry() {
+        isAutoCalibrating = true
+        try {
+            waitForFirstFrame()
+
+            for (attempt in 1..AUTO_CALIBRATE_MAX_ATTEMPTS) {
+                val lumaFrame = captureMutex.withLock {
+                    captureManager.captureDownscaledLumaFrame(downscaleFactor = 2)
+                }
+
+                if (lumaFrame == null) {
+                    delay(AUTO_CALIBRATE_RETRY_DELAY_MS)
+                    continue
+                }
+
+                if (BoardAutoLocator.isMostlyBlackFrame(lumaFrame)) {
+                    ArcMoveStateHolder.setOverlayStatus(OverlayStatus.BOARD_UNREADABLE)
+                    showToast(getString(R.string.toast_flag_secure_blocked))
+                    return
+                }
+
+                val located = BoardAutoLocator.autoLocateBoard(frame = lumaFrame)
+                if (located != null) {
+                    val geom = BoardAutoLocator.validateBoardGeometry(
+                        left = located.left,
+                        top = located.top,
+                        width = located.size,
+                        height = located.height,
+                        screenWidth = lumaFrame.fullWidth,
+                        screenHeight = lumaFrame.fullHeight
+                    )
+                    if (geom is CalibrationGeometryResult.Valid) {
+                        val boardRect = Rect(
+                            located.left,
+                            located.top,
+                            located.left + located.size,
+                            located.top + located.height
+                        )
+                        val newCal = BoardCalibration(
+                            boardRect = boardRect,
+                            clockRect = null,
+                            screenWidth = lumaFrame.fullWidth,
+                            screenHeight = lumaFrame.fullHeight
+                        )
+                        prefsManager.saveCalibration(newCal)
+                        ArcMoveStateHolder.setCalibration(newCal)
+                        resetSessionTrackers()
+
+                        // Automatically detect starting orientation and learn piece templates if starting board is visible.
+                        val autoLearned = tryAutoLearnIfStartingBoard(newCal)
+                        ArcMoveStateHolder.setOverlayStatus(OverlayStatus.READY)
+                        val msg = if (autoLearned) {
+                            getString(R.string.toast_autocalibrate_and_learned)
+                        } else {
+                            getString(R.string.toast_autocalibrate_success, located.size)
+                        }
+                        showToast(msg)
+                        return
+                    }
+                }
+
+                Log.d(TAG, "Auto-calibration attempt $attempt/$AUTO_CALIBRATE_MAX_ATTEMPTS did not detect board.")
+                if (attempt < AUTO_CALIBRATE_MAX_ATTEMPTS) {
+                    delay(AUTO_CALIBRATE_RETRY_DELAY_MS)
+                }
+            }
+
+            ArcMoveStateHolder.setOverlayStatus(OverlayStatus.BOARD_UNREADABLE)
+            showToast(getString(R.string.toast_autocalibrate_failed))
+        } finally {
+            isAutoCalibrating = false
+        }
+    }
+
+    private suspend fun tryAutoLearnIfStartingBoard(calibration: BoardCalibration): Boolean {
+        val crops = captureBoardCleanly(calibration, includeClock = false) ?: return false
+        val bitmap = crops.boardBitmap
+        if (bitmap == null) {
+            crops.recycleAll()
+            return false
+        }
+        return try {
+            val side = ArcMoveStateHolder.currentState.playerSide
+            val result = adaptiveClassifier.calibrateFromStartingBoard(bitmap, side)
+            if (result.success) {
+                boardStateTracker.resetToStartingPosition()
+                ArcMoveStateHolder.setTemplateCalibrated(true)
+                true
+            } else {
+                // Also try the opposite orientation in case player is playing as Black on starting board.
+                val flipped = if (side == PlayerSide.WHITE) PlayerSide.BLACK else PlayerSide.WHITE
+                val flippedResult = adaptiveClassifier.calibrateFromStartingBoard(bitmap, flipped)
+                if (flippedResult.success) {
+                    prefsManager.savePlayerSide(flipped)
+                    ArcMoveStateHolder.setPlayerSide(flipped)
+                    boardStateTracker.resetToStartingPosition()
+                    ArcMoveStateHolder.setTemplateCalibrated(true)
+                    true
+                } else {
+                    false
+                }
+            }
+        } finally {
+            crops.recycleAll()
+        }
+    }
+
     private suspend fun performLearnStartingBoard() {
         val state = ArcMoveStateHolder.currentState
-        val calibration = state.calibration
+        var calibration = state.calibration
             ?: prefsManager.loadCalibration()?.also { ArcMoveStateHolder.setCalibration(it) }
 
         if (calibration == null) {
-            showToast(getString(R.string.toast_calibrate_first))
-            return
+            // Auto-calibrate first if user hasn't calibrated yet!
+            performAutoCalibrationWithRetry()
+            calibration = ArcMoveStateHolder.currentState.calibration
+            if (calibration == null) return
+            if (ArcMoveStateHolder.currentState.isTemplateCalibrated) return
         }
 
         waitForFirstFrame()
 
         val lumaCheck = captureMutex.withLock {
-            captureManager.captureDownscaledLumaFrame(downscaleFactor = 4)
+            captureManager.captureDownscaledLumaFrame(downscaleFactor = 2)
         }
         if (lumaCheck != null && BoardAutoLocator.isMostlyBlackFrame(lumaCheck)) {
-            showToast("Layar game diblokir oleh FLAG_SECURE Android (frame hitam). Coba main lewat browser Chrome (chess.com/lichess.org) atau aplikasi Lichess.")
+            showToast(getString(R.string.toast_flag_secure_blocked))
             return
         }
 
@@ -886,7 +1223,20 @@ class ScreenCaptureService : Service() {
         }
 
         val calResult = try {
-            adaptiveClassifier.calibrateFromStartingBoard(boardBitmap, state.playerSide)
+            val primary = adaptiveClassifier.calibrateFromStartingBoard(boardBitmap, state.playerSide)
+            if (primary.success) {
+                primary
+            } else {
+                val flipped = if (state.playerSide == PlayerSide.WHITE) PlayerSide.BLACK else PlayerSide.WHITE
+                val secondary = adaptiveClassifier.calibrateFromStartingBoard(boardBitmap, flipped)
+                if (secondary.success) {
+                    prefsManager.savePlayerSide(flipped)
+                    ArcMoveStateHolder.setPlayerSide(flipped)
+                    secondary
+                } else {
+                    primary
+                }
+            }
         } finally {
             crops.recycleAll()
         }
@@ -894,25 +1244,51 @@ class ScreenCaptureService : Service() {
         if (calResult.success) {
             boardStateTracker.resetToStartingPosition()
             cleanBoardDiffGate.reset()
-            mode1VisibleArrowDiffGate.reset()
-            mode1ArrowsBaselineReady = false
+            visibleArrowDiffGate.reset()
+            stickyArrows.forceReset()
+            arrowsBaselineReady = false
             lastAnalyzedFen = null
             hasShownTemplateHint = false
-            hasShownRejectHint = false
             consecutiveRejectedFrames = 0
             ArcMoveStateHolder.setTemplateCalibrated(true)
+            ArcMoveStateHolder.setOverlayStatus(OverlayStatus.READY)
             showToast(calResult.message)
         } else {
+            ArcMoveStateHolder.setOverlayStatus(OverlayStatus.BOARD_UNREADABLE)
             showToast(calResult.message)
         }
     }
 
-    /**
-     * Attempts to automatically locate a vertically shifted 8x8 chess board on screen
-     * (common when switching from Bot mode to Online match mode on Chess.com / Lichess),
-     * verifies that the located board passes full chess legality (`WK=1, BK=1`), and updates
-     * [ArcMoveStateHolder] calibration in real time so both vision and arrows align seamlessly.
-     */
+    private suspend fun captureSingleValidatedFen(
+        calibration: BoardCalibration,
+        playerSide: PlayerSide
+    ): String? {
+        val crops = captureBoardCleanly(calibration, includeClock = false) ?: return null
+        val bitmap = crops.boardBitmap
+        if (bitmap == null) {
+            crops.recycleAll()
+            return null
+        }
+        return try {
+            val matrix = pieceClassifier.classifyBoard(bitmap, playerSide)
+            val probe = BoardStateTracker(requiredStableFrames = 1)
+            probe.setDefaultActiveColorIfEmpty(playerSide)
+            val fen = when (val r = probe.onFrame(matrix)) {
+                is BoardUpdateResult.Updated -> r.fen
+                is BoardUpdateResult.Unchanged -> r.fen
+                else -> null
+            } ?: return null
+            val forced = forceFenActiveColor(fen, playerSide)
+            if (FenSanityValidator.validate(forced, expectedTurn = playerSide) is FenValidationResult.Valid) {
+                forced
+            } else {
+                null
+            }
+        } finally {
+            crops.recycleAll()
+        }
+    }
+
     private suspend fun tryAutoRelocateBoard(
         currentCal: BoardCalibration,
         playerSide: PlayerSide
@@ -924,13 +1300,13 @@ class ScreenCaptureService : Service() {
         lastAutoRelocateAttemptMs = now
 
         val lumaFrame = captureMutex.withLock {
-            captureManager.captureDownscaledLumaFrame(downscaleFactor = 4)
+            captureManager.captureDownscaledLumaFrame(downscaleFactor = 2)
         } ?: return false
 
         if (BoardAutoLocator.isMostlyBlackFrame(lumaFrame)) {
             if (!hasShownBlackScreenHint) {
                 hasShownBlackScreenHint = true
-                showToast("Layar game diblokir FLAG_SECURE Android (hitam). Gunakan browser Chrome (chess.com/lichess.org) atau aplikasi Lichess.")
+                showToast(getString(R.string.toast_flag_secure_blocked))
             }
             return false
         }
@@ -951,7 +1327,7 @@ class ScreenCaptureService : Service() {
             located.left,
             located.top,
             located.left + located.size,
-            located.top + located.size
+            located.top + located.height
         )
         val shiftedClockRect = currentCal.clockRect?.let { oldClock ->
             val newTop = (oldClock.top + deltaY).coerceIn(0, (lumaFrame.fullHeight - oldClock.height()).coerceAtLeast(0))
@@ -965,7 +1341,6 @@ class ScreenCaptureService : Service() {
             screenHeight = lumaFrame.fullHeight
         )
 
-        // Verify the shifted rectangle actually classifies into a legal chess board before adopting it.
         val verifyCrops = captureBoardRawNoHide(candidateCal, includeClock = false) ?: return false
         val verifyBitmap = verifyCrops.boardBitmap
         if (verifyBitmap == null) {
@@ -993,23 +1368,15 @@ class ScreenCaptureService : Service() {
         }
 
         if (!isLegalBoard) {
-            Log.d(TAG, "Auto-relocate candidate at top=${located.top} (conf=${located.confidence}) failed legality check.")
             return false
         }
 
-        Log.i(
-            TAG,
-            "Auto-relocated board for online layout: top ${currentCal.boardRect.top} -> ${located.top} (size=${located.size}, conf=${located.confidence})"
-        )
+        Log.i(TAG, "Auto-relocated board for Firefox layout: top ${currentCal.boardRect.top} -> ${located.top}")
+        prefsManager.saveCalibration(candidateCal)
         ArcMoveStateHolder.setCalibration(candidateCal)
-        boardStateTracker.clear()
-        cleanBoardDiffGate.reset()
-        mode1VisibleArrowDiffGate.reset()
-        mode1ArrowsBaselineReady = false
-        lastAnalyzedFen = null
-        consecutiveRejectedFrames = 0
-        hasShownRejectHint = false
-        showToast("Posisi papan otomatis disesuaikan dengan tata letak layar!")
+        resetSessionTrackers()
+        ArcMoveStateHolder.setOverlayStatus(OverlayStatus.READY)
+        showToast("Posisi papan otomatis disesuaikan dengan tata letak Firefox!")
         return true
     }
 
@@ -1021,11 +1388,6 @@ class ScreenCaptureService : Service() {
         }
     }
 
-    /**
-     * Waits at least [minWaitMs] and until [ScreenCaptureManager.frameSequence] advances past
-     * [previousSeq] (capped at [maxWaitMs]) so subsequent reads never observe a stale pre-change
-     * frame from the 200ms capture throttle buffer.
-     */
     private suspend fun waitForNextFrameAfter(
         previousSeq: Long,
         minWaitMs: Long,
@@ -1042,9 +1404,6 @@ class ScreenCaptureService : Service() {
         }
     }
 
-    /**
-     * Captures the current board crop WITHOUT hiding arrows — used for zero-flicker change watching.
-     */
     private suspend fun captureBoardRawNoHide(
         calibration: BoardCalibration,
         includeClock: Boolean
@@ -1059,11 +1418,20 @@ class ScreenCaptureService : Service() {
         }
     }
 
-    /**
-     * Anti-Self-Occlusion capture used ONLY when classifying the board:
-     * hides ArrowOverlayView if currently visible, waits for post-hide frame (~25-85ms),
-     * captures the clean board crop, and ALWAYS restores visibility in `finally`.
-     */
+    private suspend fun waitForFreshCaptureFrame(
+        previousSeq: Long,
+        maxWaitMs: Long
+    ) {
+        var waitedMs = 0L
+        while (captureManager.isRunning &&
+            captureManager.frameSequence <= previousSeq &&
+            waitedMs < maxWaitMs
+        ) {
+            delay(15L)
+            waitedMs += 15L
+        }
+    }
+
     private suspend fun captureBoardCleanly(
         calibration: BoardCalibration,
         includeClock: Boolean
@@ -1083,15 +1451,14 @@ class ScreenCaptureService : Service() {
                 )
             }
 
-            val seqBeforeHide = captureManager.frameSequence
             ArcMoveStateHolder.setArrowsTemporarilyHidden(true)
             try {
-                delay(ANTI_OCCLUSION_DELAY_MS)
-                var extraWait = 0L
-                while (captureManager.frameSequence == seqBeforeHide && extraWait < ANTI_OCCLUSION_EXTRA_MAX_MS) {
-                    delay(15L)
-                    extraWait += 15L
-                }
+                // Wait for Main thread + SurfaceFlinger to finish compositing without arrows,
+                // then force-decode one fresh frame bypassing the 100ms throttle.
+                delay(ANTI_OCCLUSION_POST_HIDE_SETTLE_MS)
+                val seqAfterHide = captureManager.frameSequence
+                captureManager.requestFreshFrame()
+                waitForFreshCaptureFrame(seqAfterHide, ANTI_OCCLUSION_EXTRA_MAX_MS)
                 captureManager.captureCrops(
                     boardRect = calibration.boardRect,
                     clockRect = if (includeClock) calibration.clockRect else null,
@@ -1204,6 +1571,7 @@ class ScreenCaptureService : Service() {
 
         const val ACTION_START_CAPTURE = "com.arcmove.app.action.START_SCREEN_CAPTURE"
         const val ACTION_STOP_CAPTURE = "com.arcmove.app.action.STOP_SCREEN_CAPTURE"
+        const val ACTION_AUTO_CALIBRATE = "com.arcmove.app.action.AUTO_CALIBRATE_BOARD"
         const val ACTION_LEARN_STARTING_BOARD = "com.arcmove.app.action.LEARN_STARTING_BOARD"
         const val ACTION_SCAN_NOW = "com.arcmove.app.action.SCAN_NOW"
 
@@ -1211,30 +1579,31 @@ class ScreenCaptureService : Service() {
         private const val EXTRA_RESULT_DATA = "com.arcmove.app.extra.RESULT_DATA"
         private const val EXTRA_PENDING_ACTION = "com.arcmove.app.extra.PENDING_ACTION"
 
-        private const val POST_POPUP_CLOSE_DELAY_MS = 160L
+        private const val POST_POPUP_CLOSE_DELAY_MS = 180L
+        private const val POST_POPUP_CLOSE_SETTLE_MS = 300L
         private const val POST_PERMISSION_DIALOG_DELAY_MS = 750L
         private const val FIRST_FRAME_WAIT_MAX_MS = 600L
-        private const val ARROW_RENDER_SETTLE_MS = 130L
-        private const val ARROW_BASELINE_MAX_WAIT_MS = 280L
-        private const val MOVE_ANIMATION_SETTLE_MS = 120L
-        private const val MOVE_ANIMATION_MAX_WAIT_MS = 260L
-        private const val ANTI_OCCLUSION_DELAY_MS = 25L
+        private const val ARROW_RENDER_SETTLE_MS = 260L
+        private const val ARROW_BASELINE_MAX_WAIT_MS = 580L
+        private const val ANTI_OCCLUSION_POST_HIDE_SETTLE_MS = 65L
         private const val ANTI_OCCLUSION_EXTRA_MAX_MS = 180L
-        private const val ARROW_WATCH_INTERVAL_MS = 80L
-        private const val STABILIZING_RETRY_INTERVAL_MS = 100L
-        private const val MODE1_INTERVAL_MS = 110L
+        private const val ARROW_WATCH_INTERVAL_MS = 100L
+        private const val STABILIZING_RETRY_INTERVAL_MS = 110L
+        private const val MODE1_INTERVAL_MS = 120L
         private const val MODE2_CLOCK_OCR_INTERVAL_MS = 1000L
-        private const val MODE2_LOOP_TICK_MS = 300L
-        private const val MODE2_MOVE_GRACE_MS = 180L
-        private const val MODE3_POST_GESTURE_SETTLE_MS = 600L
-        private const val MODE2_AUTO_HIDE_TIMEOUT_MS = 6000L
+        private const val MODE2_LOOP_TICK_MS = 280L
         private const val MODE2_AUTO_TRIGGER_COOLDOWN_MS = 7000L
+        private const val MAX_SMART_SCAN_RETRIES = 2
+        private const val SMART_RETRY_DELAY_MS = 300L
+        private const val STICKY_CONFIRM_MAX_SAMPLES = 4
+        private const val AUTO_CALIBRATE_MAX_ATTEMPTS = 3
+        private const val AUTO_CALIBRATE_RETRY_DELAY_MS = 300L
         private const val AUTO_RELOCATE_REJECT_THRESHOLD = 3
         private const val REJECT_IDLE_BACKOFF_THRESHOLD = 4
-        private const val GAME_OVER_MODAL_REJECT_THRESHOLD = 4
         private const val REJECT_BACKOFF_INTERVAL_MS = 700L
         private const val AUTO_RELOCATE_COOLDOWN_MS = 5000L
-        private const val REJECT_HINT_THRESHOLD = 7
+        private const val REJECT_HINT_THRESHOLD = 6
+        private const val ERROR_RECOVERY_DELAY_MS = 300L
         private const val TOAST_DEDUPE_MS = 3000L
         private const val IDLE_POLL_MS = 400L
 
@@ -1257,6 +1626,13 @@ class ScreenCaptureService : Service() {
 
         fun stop(context: Context) {
             context.stopService(Intent(context, ScreenCaptureService::class.java))
+        }
+
+        fun requestAutoCalibrate(context: Context) {
+            val intent = Intent(context, ScreenCaptureService::class.java).apply {
+                action = ACTION_AUTO_CALIBRATE
+            }
+            context.startService(intent)
         }
 
         fun requestLearnStartingBoard(context: Context) {

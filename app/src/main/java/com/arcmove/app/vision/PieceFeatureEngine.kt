@@ -24,23 +24,39 @@ import kotlin.math.sqrt
  */
 object PieceFeatureEngine {
 
-    const val SAMPLE_DIM = 24
+    const val SAMPLE_DIM = 32
     const val FEATURE_SIZE = SAMPLE_DIM * SAMPLE_DIM
     const val PIECE_CLASS_COUNT = 12 // WP..WK (0..5), BP..BK (6..11)
 
-    // Inner 6x6 torso core (x=9..14, y=10..15 = 36 pixels) sits squarely inside the solid body
-    // of every chess piece (including compact pawns), excluding outer outlines and square corners.
-    private const val CORE_X_MIN = 9
-    private const val CORE_X_MAX = 14
-    private const val CORE_Y_MIN = 10
-    private const val CORE_Y_MAX = 15
+    // Inner 8x8 torso core (x=12..19, y=13..20 = 64 pixels) sits squarely inside the solid body
+    // of every chess piece at 32x32 resolution, excluding outer outlines and square corners.
+    private const val CORE_X_MIN = 12
+    private const val CORE_X_MAX = 19
+    private const val CORE_Y_MIN = 13
+    private const val CORE_Y_MAX = 20
     private const val CORE_SIZE = (CORE_X_MAX - CORE_X_MIN + 1) * (CORE_Y_MAX - CORE_Y_MIN + 1)
+
+    // Scanline interior mask bounds for background-invariant White vs Black separation at 32x32
+    // (critical for narrow Pawns on bright Light / Yellow-highlighted Chess.com squares).
+    private const val SCAN_Y_MIN = 5
+    private const val SCAN_Y_MAX = 27
+    private const val SCAN_X_MIN = 3
+    private const val SCAN_X_MAX = 28
+    private const val BG_DIFF_THRESHOLD = 0.12f
+    private const val MIN_INTERIOR_PIXELS = 12
+
+    // Coordinate label mask pockets at 32x32 (Chess.com draws rank digits '1'..'8' in top-left
+    // and file letters 'a'..'h' in bottom-right). Masking them eliminates false edge energy.
+    private const val COORD_TL_X_MAX = 6
+    private const val COORD_TL_Y_MAX = 7
+    private const val COORD_BR_X_MIN = 25
+    private const val COORD_BR_Y_MIN = 24
 
     private const val GRAD_SMOOTH_WEIGHT = 0.60f
     private const val GRAD_SHARP_WEIGHT = 0.40f
-    private const val DEFAULT_EMPTY_EDGE_CUTOFF = 0.045f
+    private const val DEFAULT_EMPTY_EDGE_CUTOFF = 0.040f
     private const val DEFAULT_COLOR_LUMA_CUTOFF = 0.50f
-    private const val MIN_KING_CONFIDENCE = 0.45f
+    private const val MIN_KING_CONFIDENCE = 0.38f
 
     data class SquareFeatures(
         val grad: FloatArray,
@@ -71,35 +87,39 @@ object PieceFeatureEngine {
             "Expected $FEATURE_SIZE pixels, got ${argbPixels.size}"
         }
 
+        val rArr = FloatArray(FEATURE_SIZE)
+        val gArr = FloatArray(FEATURE_SIZE)
+        val bArr = FloatArray(FEATURE_SIZE)
         val luma = FloatArray(FEATURE_SIZE)
         for (i in 0 until FEATURE_SIZE) {
             val px = argbPixels[i]
             val r = ((px ushr 16) and 0xFF) / 255f
             val g = ((px ushr 8) and 0xFF) / 255f
             val b = (px and 0xFF) / 255f
+            rArr[i] = r
+            gArr[i] = g
+            bArr[i] = b
             luma[i] = 0.299f * r + 0.587f * g + 0.114f * b
         }
 
-        // Median luminance of the inner 6x6 piece torso robustly separates White vs Black pieces
-        // on Light, Dark, and Yellow-highlighted squares without outline or background bias.
-        val coreLumas = FloatArray(CORE_SIZE)
-        var coreIdx = 0
-        for (y in CORE_Y_MIN..CORE_Y_MAX) {
-            val rowOffset = y * SAMPLE_DIM
-            for (x in CORE_X_MIN..CORE_X_MAX) {
-                coreLumas[coreIdx++] = luma[rowOffset + x]
-            }
-        }
-        coreLumas.sort()
-        val centerMedianLuma = coreLumas[CORE_SIZE / 2]
+        // Background-subtracted scanline interior median luminance separates White vs Black
+        // pieces cleanly even for narrow Pawns on bright Light/Yellow Chess.com squares.
+        val centerMedianLuma = computePieceInteriorMedianLuma(rArr, gArr, bArr, luma)
 
         // Edge gradient magnitude on luminance (always positive regardless of light/dark square).
+        // Excludes tiny top-left (rank '1'..'8') and bottom-right (file 'a'..'h') coordinate pockets
+        // so empty squares and pieces on edge files/ranks never get distorted by Chess.com labels.
         val grad = FloatArray(FEATURE_SIZE)
         var energySum = 0f
+        var energyPixels = 0
         for (y in 0 until SAMPLE_DIM) {
             val yUp = max(0, y - 1)
             val yDown = min(SAMPLE_DIM - 1, y + 1)
             for (x in 0 until SAMPLE_DIM) {
+                if (isCoordinateLabelCorner(x, y)) {
+                    grad[y * SAMPLE_DIM + x] = 0f
+                    continue
+                }
                 val xLeft = max(0, x - 1)
                 val xRight = min(SAMPLE_DIM - 1, x + 1)
                 val dx = luma[y * SAMPLE_DIM + xRight] - luma[y * SAMPLE_DIM + xLeft]
@@ -107,9 +127,10 @@ object PieceFeatureEngine {
                 val mag = abs(dx) + abs(dy)
                 grad[y * SAMPLE_DIM + x] = mag
                 energySum += mag
+                energyPixels++
             }
         }
-        val meanEdgeEnergy = energySum / FEATURE_SIZE.toFloat()
+        val meanEdgeEnergy = if (energyPixels > 0) energySum / energyPixels.toFloat() else 0f
 
         // 3x3 smoothed gradient provides resilience against 1-3px calibration drift.
         val gradSmooth = FloatArray(FEATURE_SIZE)
@@ -211,13 +232,16 @@ object PieceFeatureEngine {
             )
         }
 
-        // Percentile-based empty cutoff resists stray corner coordinate digits on edge empty squares.
+        // Percentile-based empty cutoff resists stray coordinate digits and legal-move dots.
         emptyEnergies.sort()
         pieceEnergies.sort()
         val p75Empty = emptyEnergies[(emptyEnergies.size * 3 / 4).coerceIn(0, emptyEnergies.lastIndex)]
+        val p90Empty = emptyEnergies[(emptyEnergies.size * 9 / 10).coerceIn(0, emptyEnergies.lastIndex)]
         val p10Piece = pieceEnergies[(pieceEnergies.size / 10).coerceIn(0, pieceEnergies.lastIndex)]
         val emptyCutoff = if (p10Piece > p75Empty * 1.15f) {
-            p75Empty + (p10Piece - p75Empty) * 0.40f
+            val baseCutoff = p75Empty + (p10Piece - p75Empty) * 0.45f
+            val dotResistantFloor = max(baseCutoff, p90Empty * 1.35f)
+            min(dotResistantFloor, p10Piece * 0.82f)
         } else {
             DEFAULT_EMPTY_EDGE_CUTOFF
         }
@@ -353,6 +377,98 @@ object PieceFeatureEngine {
                 }
             }
         }
+    }
+
+    private fun isCoordinateLabelCorner(x: Int, y: Int): Boolean {
+        return (x <= COORD_TL_X_MAX && y <= COORD_TL_Y_MAX) ||
+            (x >= COORD_BR_X_MIN && y >= COORD_BR_Y_MIN)
+    }
+
+    private fun computePieceInteriorMedianLuma(
+        rArr: FloatArray,
+        gArr: FloatArray,
+        bArr: FloatArray,
+        luma: FloatArray
+    ): Float {
+        // Sample clean TOP-RIGHT and BOTTOM-LEFT corners (100% free of Chess.com's top-left
+        // rank digits '1'..'8' and bottom-right file letters 'a'..'h').
+        val cornerR = FloatArray(32)
+        val cornerG = FloatArray(32)
+        val cornerB = FloatArray(32)
+        var cIdx = 0
+        for (y in 0..3) {
+            val rowOff = y * SAMPLE_DIM
+            for (x in (SAMPLE_DIM - 4) until SAMPLE_DIM) {
+                val i = rowOff + x
+                cornerR[cIdx] = rArr[i]
+                cornerG[cIdx] = gArr[i]
+                cornerB[cIdx] = bArr[i]
+                cIdx++
+            }
+        }
+        for (y in (SAMPLE_DIM - 4) until SAMPLE_DIM) {
+            val rowOff = y * SAMPLE_DIM
+            for (x in 0..3) {
+                val i = rowOff + x
+                cornerR[cIdx] = rArr[i]
+                cornerG[cIdx] = gArr[i]
+                cornerB[cIdx] = bArr[i]
+                cIdx++
+            }
+        }
+        cornerR.sort()
+        cornerG.sort()
+        cornerB.sort()
+        val bgR = cornerR[16]
+        val bgG = cornerG[16]
+        val bgB = cornerB[16]
+
+        val interiorLumas = FloatArray((SCAN_Y_MAX - SCAN_Y_MIN + 1) * (SCAN_X_MAX - SCAN_X_MIN + 1))
+        var count = 0
+        for (y in SCAN_Y_MIN..SCAN_Y_MAX) {
+            val rowOff = y * SAMPLE_DIM
+            var leftEdge = -1
+            for (x in SCAN_X_MIN..SCAN_X_MAX) {
+                val i = rowOff + x
+                val dist = abs(rArr[i] - bgR) + abs(gArr[i] - bgG) + abs(bArr[i] - bgB)
+                if (dist >= BG_DIFF_THRESHOLD) {
+                    leftEdge = x
+                    break
+                }
+            }
+            if (leftEdge < 0) continue
+
+            var rightEdge = -1
+            for (x in SCAN_X_MAX downTo leftEdge) {
+                val i = rowOff + x
+                val dist = abs(rArr[i] - bgR) + abs(gArr[i] - bgG) + abs(bArr[i] - bgB)
+                if (dist >= BG_DIFF_THRESHOLD) {
+                    rightEdge = x
+                    break
+                }
+            }
+            if (rightEdge - leftEdge >= 2) {
+                for (x in (leftEdge + 1) until rightEdge) {
+                    interiorLumas[count++] = luma[rowOff + x]
+                }
+            }
+        }
+
+        if (count >= MIN_INTERIOR_PIXELS) {
+            interiorLumas.sort(0, count)
+            return interiorLumas[count / 2]
+        }
+
+        val coreLumas = FloatArray(CORE_SIZE)
+        var coreIdx = 0
+        for (y in CORE_Y_MIN..CORE_Y_MAX) {
+            val rowOffset = y * SAMPLE_DIM
+            for (x in CORE_X_MIN..CORE_X_MAX) {
+                coreLumas[coreIdx++] = luma[rowOffset + x]
+            }
+        }
+        coreLumas.sort()
+        return coreLumas[CORE_SIZE / 2]
     }
 
     private fun l2NormalizeInPlace(vec: FloatArray) {

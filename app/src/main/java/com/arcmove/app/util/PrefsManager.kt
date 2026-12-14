@@ -4,14 +4,13 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.graphics.Rect
 import com.arcmove.app.model.AnalysisSpeedPreset
+import com.arcmove.app.model.AssistMode
 import com.arcmove.app.model.BoardCalibration
 import com.arcmove.app.model.PlayerSide
-import com.arcmove.app.service.GestureStyle
-import com.arcmove.app.service.HumanizedGestureConfig
 
 /**
- * Persistent storage manager backed by SharedPreferences for board/clock calibration
- * and user preferences.
+ * Persistent storage manager backed by SharedPreferences for board calibration,
+ * user preferences, and Mode 1 / Mode 2 usage guide acknowledgement flags.
  */
 class PrefsManager(context: Context) {
 
@@ -124,29 +123,20 @@ class PrefsManager(context: Context) {
         return prefs.getInt(KEY_CLOCK_THRESHOLD_SEC, DEFAULT_CLOCK_THRESHOLD_SEC).coerceIn(5, 300)
     }
 
-    fun saveHumanizedGestureConfig(config: HumanizedGestureConfig) {
-        val safeMin = config.minDelayMs.coerceIn(HumanizedGestureConfig.MIN_ALLOWED_DELAY_MS, 5000L)
-        val safeMax = config.maxDelayMs.coerceIn(safeMin + 50L, 10000L)
-        prefs.edit()
-            .putLong(KEY_AUTO_MIN_DELAY_MS, safeMin)
-            .putLong(KEY_AUTO_MAX_DELAY_MS, safeMax)
-            .putString(KEY_GESTURE_STYLE, config.gestureStyle.name)
-            .apply()
+    fun hasSeenModeGuide(mode: AssistMode): Boolean {
+        val key = when (mode) {
+            AssistMode.EVERY_TURN -> KEY_SEEN_GUIDE_MODE_1
+            AssistMode.ON_DEMAND_CLOCK -> KEY_SEEN_GUIDE_MODE_2
+        }
+        return prefs.getBoolean(key, false)
     }
 
-    fun loadHumanizedGestureConfig(): HumanizedGestureConfig {
-        val minMs = prefs.getLong(KEY_AUTO_MIN_DELAY_MS, HumanizedGestureConfig.DEFAULT_MIN_DELAY_MS)
-            .coerceIn(HumanizedGestureConfig.MIN_ALLOWED_DELAY_MS, 5000L)
-        val maxMs = prefs.getLong(KEY_AUTO_MAX_DELAY_MS, HumanizedGestureConfig.DEFAULT_MAX_DELAY_MS)
-            .coerceIn(minMs + 50L, 10000L)
-        val rawStyle = prefs.getString(KEY_GESTURE_STYLE, GestureStyle.TAP_TO_TAP.name)
-        val style = runCatching { GestureStyle.valueOf(rawStyle ?: GestureStyle.TAP_TO_TAP.name) }
-            .getOrDefault(GestureStyle.TAP_TO_TAP)
-        return HumanizedGestureConfig(
-            minDelayMs = minMs,
-            maxDelayMs = maxMs,
-            gestureStyle = style
-        )
+    fun markModeGuideSeen(mode: AssistMode) {
+        val key = when (mode) {
+            AssistMode.EVERY_TURN -> KEY_SEEN_GUIDE_MODE_1
+            AssistMode.ON_DEMAND_CLOCK -> KEY_SEEN_GUIDE_MODE_2
+        }
+        prefs.edit().putBoolean(key, true).apply()
     }
 
     companion object {
@@ -167,8 +157,7 @@ class PrefsManager(context: Context) {
         private const val KEY_PLAYER_SIDE = "player_side"
         private const val KEY_SPEED_PRESET = "speed_preset"
         private const val KEY_CLOCK_THRESHOLD_SEC = "clock_threshold_sec"
-        private const val KEY_AUTO_MIN_DELAY_MS = "auto_min_delay_ms"
-        private const val KEY_AUTO_MAX_DELAY_MS = "auto_max_delay_ms"
-        private const val KEY_GESTURE_STYLE = "gesture_style"
+        private const val KEY_SEEN_GUIDE_MODE_1 = "seen_guide_mode_1"
+        private const val KEY_SEEN_GUIDE_MODE_2 = "seen_guide_mode_2"
     }
 }

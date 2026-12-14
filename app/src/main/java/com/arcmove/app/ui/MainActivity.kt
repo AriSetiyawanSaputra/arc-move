@@ -1,15 +1,21 @@
 package com.arcmove.app.ui
 
 import android.Manifest
+import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.View
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
@@ -20,8 +26,15 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.arcmove.app.R
 import com.arcmove.app.databinding.ActivityMainBinding
 import com.arcmove.app.databinding.ItemMoveCandidateBinding
+import com.arcmove.app.engine.FenSanityValidator
+import com.arcmove.app.engine.FenValidationResult
 import com.arcmove.app.engine.StockfishEngine
 import com.arcmove.app.engine.WinProbabilityCalculator
+import com.arcmove.app.license.AppConfig
+import com.arcmove.app.license.LicenseFormatters
+import com.arcmove.app.license.LicenseInfo
+import com.arcmove.app.license.LicenseManager
+import com.arcmove.app.license.LicenseState
 import com.arcmove.app.model.ArcMoveStateHolder
 import com.arcmove.app.model.ArcMoveUiState
 import com.arcmove.app.model.AssistMode
@@ -29,11 +42,9 @@ import com.arcmove.app.model.EngineAnalysisResult
 import com.arcmove.app.model.MoveCandidate
 import com.arcmove.app.model.PlayerSide
 import com.arcmove.app.service.FloatingBubbleService
-import com.arcmove.app.service.GestureStyle
-import com.arcmove.app.service.HumanizedGestureConfig
+import com.arcmove.app.service.ScreenCaptureService
 import com.arcmove.app.util.PermissionHelper
 import com.arcmove.app.util.PrefsManager
-import com.arcmove.app.util.SecurePrefsManager
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
@@ -42,9 +53,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var binding: ActivityMainBinding
     private lateinit var stockfishEngine: StockfishEngine
     private lateinit var prefsManager: PrefsManager
-    private lateinit var securePrefsManager: SecurePrefsManager
-    private var selectedGestureStyle: GestureStyle = GestureStyle.TAP_TO_TAP
+    private lateinit var licenseManager: LicenseManager
     private var analysisJob: Job? = null
+    private var licenseCheckJob: Job? = null
+    private var isConsoleExpanded: Boolean = false
+    private var activeGuideDialog: AlertDialog? = null
+    private var activeBlockingDialog: AlertDialog? = null
+    private var dismissedAnnouncementText: String? = null
+    private var lastVerifiedAtMs: Long = 0L
 
     private val overlayPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
@@ -58,6 +74,13 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        licenseManager = LicenseManager.getInstance(applicationContext)
+        if (!licenseManager.hasStoredSession()) {
+            redirectToActivationGate(reasonMessage = null)
+            return
+        }
+
         enableEdgeToEdge()
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
@@ -70,7 +93,6 @@ class MainActivity : AppCompatActivity() {
 
         stockfishEngine = StockfishEngine(applicationContext)
         prefsManager = PrefsManager(applicationContext)
-        securePrefsManager = SecurePrefsManager(applicationContext)
 
         if (ArcMoveStateHolder.currentState.calibration == null) {
             prefsManager.loadCalibration()?.let { saved ->
@@ -84,19 +106,235 @@ class MainActivity : AppCompatActivity() {
         setupInitialInputs()
         setupListeners()
         observeArcMoveState()
+        renderStoredLicensePreview()
         refreshPermissionStatuses()
-        refreshApiKeyStatus()
+
+        handleIncomingIntent(intent)
+        runLicenseGateCheck(forceOnline = true)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
     }
 
     override fun onResume() {
         super.onResume()
+        if (!::binding.isInitialized) return
         refreshPermissionStatuses()
+        if (!licenseManager.hasStoredSession()) {
+            redirectToActivationGate(reasonMessage = null)
+            return
+        }
+        val elapsedSinceLastCheck = SystemClock.elapsedRealtime() - lastVerifiedAtMs
+        if (elapsedSinceLastCheck >= RESUME_VERIFY_COOLDOWN_MS) {
+            runLicenseGateCheck(forceOnline = true)
+        }
     }
 
     override fun onDestroy() {
+        activeGuideDialog?.dismiss()
+        activeGuideDialog = null
+        activeBlockingDialog?.dismiss()
+        activeBlockingDialog = null
+        licenseCheckJob?.cancel()
         analysisJob?.cancel()
-        stockfishEngine.shutdownAsync()
+        if (::stockfishEngine.isInitialized) {
+            stockfishEngine.shutdownAsync()
+        }
         super.onDestroy()
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_OPEN_MODE_GUIDE, false) == true) {
+            intent.removeExtra(EXTRA_OPEN_MODE_GUIDE)
+            showModeGuideDialog(highlightMode = ArcMoveStateHolder.currentState.activeMode)
+        }
+    }
+
+    private fun renderStoredLicensePreview() {
+        val session = licenseManager.getCurrentSession() ?: return
+        val expiryLabel = LicenseFormatters.formatExpiryForDisplay(session.expiresAt)
+        binding.tvLicenseStatusBadge.text = getString(R.string.license_badge_checking)
+        binding.tvLicenseStatusBadge.setBackgroundResource(R.drawable.bg_badge_blue)
+        binding.tvLicenseStatusBadge.setTextColor(ContextCompat.getColor(this, R.color.arc_blue_accent))
+        binding.tvLicenseExpirySummary.text = "Masa berlaku: $expiryLabel"
+        renderAnnouncement(session.lastAppConfig?.announcementText)
+    }
+
+    private fun runLicenseGateCheck(forceOnline: Boolean) {
+        if (licenseCheckJob?.isActive == true) return
+        licenseCheckJob = lifecycleScope.launch {
+            val state = if (forceOnline) {
+                licenseManager.verifyAccessOnStartup()
+            } else {
+                licenseManager.verifyOfflineOnly()
+            }
+            lastVerifiedAtMs = SystemClock.elapsedRealtime()
+            applyLicenseState(state)
+        }
+    }
+
+    private fun applyLicenseState(state: LicenseState) {
+        if (isFinishing || isDestroyed) return
+        when (state) {
+            is LicenseState.ValidOnline -> {
+                dismissBlockingDialog()
+                renderActiveLicenseCard(info = state.info, isOfflineMode = false)
+                renderAnnouncement(state.appConfig.announcementText)
+            }
+
+            is LicenseState.ValidOffline -> {
+                dismissBlockingDialog()
+                renderActiveLicenseCard(info = state.info, isOfflineMode = true)
+                renderAnnouncement(state.appConfig?.announcementText)
+            }
+
+            is LicenseState.Maintenance -> {
+                stopOverlayServices()
+                showMaintenanceBlockingDialog(state.message)
+            }
+
+            is LicenseState.ForceUpdate -> {
+                stopOverlayServices()
+                showForceUpdateBlockingDialog(state.appConfig)
+            }
+
+            is LicenseState.Unactivated -> {
+                redirectToActivationGate(state.message)
+            }
+
+            is LicenseState.Expired -> {
+                redirectToActivationGate(state.message)
+            }
+
+            is LicenseState.Revoked -> {
+                redirectToActivationGate(state.message)
+            }
+
+            is LicenseState.DeviceMismatch -> {
+                redirectToActivationGate(state.message)
+            }
+
+            is LicenseState.ClockRollback -> {
+                redirectToActivationGate(state.message)
+            }
+
+            is LicenseState.NetworkError -> {
+                redirectToActivationGate(state.message)
+            }
+        }
+    }
+
+    private fun renderActiveLicenseCard(info: LicenseInfo, isOfflineMode: Boolean) {
+        if (isOfflineMode) {
+            binding.tvLicenseStatusBadge.text = getString(R.string.license_badge_offline)
+            binding.tvLicenseStatusBadge.setBackgroundResource(R.drawable.bg_badge_blue)
+            binding.tvLicenseStatusBadge.setTextColor(ContextCompat.getColor(this, R.color.arc_blue_accent))
+        } else {
+            binding.tvLicenseStatusBadge.text = getString(R.string.license_badge_online)
+            binding.tvLicenseStatusBadge.setBackgroundResource(R.drawable.bg_badge_ok)
+            binding.tvLicenseStatusBadge.setTextColor(ContextCompat.getColor(this, R.color.arc_emerald))
+        }
+
+        val expiryLabel = LicenseFormatters.formatExpiryForDisplay(info.expiresAt)
+        val modeNote = if (isOfflineMode) " • Grace period offline aktif" else ""
+        binding.tvLicenseExpirySummary.text = "Masa berlaku: $expiryLabel$modeNote"
+    }
+
+    private fun renderAnnouncement(text: String?) {
+        val clean = text?.trim().orEmpty()
+        if (clean.isEmpty() || clean == dismissedAnnouncementText) {
+            binding.cardAnnouncement.visibility = View.GONE
+            return
+        }
+        binding.tvAnnouncementText.text = clean
+        binding.cardAnnouncement.visibility = View.VISIBLE
+    }
+
+    private fun showMaintenanceBlockingDialog(message: String) {
+        dismissBlockingDialog()
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(getString(R.string.dialog_maintenance_title))
+            .setMessage(message)
+            .setCancelable(false)
+            .setPositiveButton(getString(R.string.btn_retry)) { _, _ ->
+                runLicenseGateCheck(forceOnline = true)
+            }
+            .setNegativeButton(getString(R.string.btn_exit_app)) { _, _ ->
+                finishAffinity()
+            }
+            .create()
+        activeBlockingDialog = dialog
+        dialog.show()
+    }
+
+    private fun showForceUpdateBlockingDialog(appConfig: AppConfig) {
+        dismissBlockingDialog()
+        val versionSuffix = appConfig.latestVersionName
+            .takeIf { it.isNotBlank() }
+            ?.let { " versi $it" }
+            .orEmpty()
+        val body = "Versi ArcMove Anda sudah usang. Silakan perbarui ke$versionSuffix untuk melanjutkan penggunaan."
+
+        val builder = AlertDialog.Builder(this)
+            .setTitle(getString(R.string.dialog_force_update_title))
+            .setMessage(body)
+            .setCancelable(false)
+            .setNegativeButton(getString(R.string.btn_exit_app)) { _, _ ->
+                finishAffinity()
+            }
+
+        val downloadUrl = appConfig.downloadUrl?.trim().orEmpty()
+        if (downloadUrl.startsWith("https://", ignoreCase = true) ||
+            downloadUrl.startsWith("http://", ignoreCase = true)
+        ) {
+            builder.setPositiveButton(getString(R.string.btn_update_now)) { _, _ ->
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(downloadUrl)))
+                } catch (_: Exception) {
+                    Toast.makeText(this, "Tidak dapat membuka tautan pembaruan.", Toast.LENGTH_SHORT).show()
+                }
+            }
+        } else {
+            builder.setPositiveButton(getString(R.string.btn_retry)) { _, _ ->
+                runLicenseGateCheck(forceOnline = true)
+            }
+        }
+
+        val dialog = builder.create()
+        activeBlockingDialog = dialog
+        dialog.show()
+    }
+
+    private fun dismissBlockingDialog() {
+        activeBlockingDialog?.dismiss()
+        activeBlockingDialog = null
+    }
+
+    private fun confirmSwitchLicense() {
+        AlertDialog.Builder(this)
+            .setTitle(getString(R.string.dialog_logout_title))
+            .setMessage(getString(R.string.dialog_logout_message))
+            .setPositiveButton(getString(R.string.btn_confirm_logout)) { _, _ ->
+                stopOverlayServices()
+                licenseManager.logout()
+                redirectToActivationGate(reasonMessage = null)
+            }
+            .setNegativeButton(getString(R.string.btn_cancel_dialog), null)
+            .show()
+    }
+
+    private fun stopOverlayServices() {
+        FloatingBubbleService.stop(this)
+        ScreenCaptureService.stop(this)
+    }
+
+    private fun redirectToActivationGate(reasonMessage: String?) {
+        stopOverlayServices()
+        startActivity(LicenseActivationActivity.createIntent(this, reasonMessage))
+        finish()
     }
 
     private fun setupInitialInputs() {
@@ -104,14 +342,35 @@ class MainActivity : AppCompatActivity() {
             binding.etFenInput.setText(DEFAULT_TACTICAL_FEN)
         }
         binding.etClockThresholdSec.setText(prefsManager.loadClockThresholdSeconds().toString())
-        val gestureConfig = prefsManager.loadHumanizedGestureConfig()
-        binding.etAutoMoveMinMs.setText(gestureConfig.minDelayMs.toString())
-        binding.etAutoMoveMaxMs.setText(gestureConfig.maxDelayMs.toString())
-        selectedGestureStyle = gestureConfig.gestureStyle
-        renderGestureStyleSegments()
+        updateConsoleExpansionUi()
     }
 
     private fun setupListeners() {
+        binding.btnDismissAnnouncement.setOnClickListener {
+            dismissedAnnouncementText = binding.tvAnnouncementText.text?.toString()
+            binding.cardAnnouncement.visibility = View.GONE
+        }
+
+        binding.btnSwitchLicense.setOnClickListener {
+            confirmSwitchLicense()
+        }
+
+        binding.btnModeGuideInfo.setOnClickListener {
+            showModeGuideDialog(highlightMode = ArcMoveStateHolder.currentState.activeMode)
+        }
+
+        binding.btnOpenModeGuide.setOnClickListener {
+            showModeGuideDialog(highlightMode = ArcMoveStateHolder.currentState.activeMode)
+        }
+
+        binding.cardDashMode2.setOnClickListener {
+            selectAssistModeWithGuide(AssistMode.ON_DEMAND_CLOCK)
+        }
+
+        binding.cardDashMode1.setOnClickListener {
+            selectAssistModeWithGuide(AssistMode.EVERY_TURN)
+        }
+
         binding.btnGrantOverlay.setOnClickListener {
             overlayPermissionLauncher.launch(PermissionHelper.createOverlayPermissionIntent(this))
         }
@@ -126,48 +385,16 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        binding.btnGrantAccessibility.setOnClickListener {
-            startActivity(PermissionHelper.createAccessibilitySettingsIntent())
-        }
-
         binding.btnBatteryOptimization.setOnClickListener {
             try {
                 startActivity(PermissionHelper.createBatteryOptimizationSettingsIntent())
             } catch (_: Exception) {
-                Toast.makeText(this, "Buka pengaturan baterai perangkat secara manual.", Toast.LENGTH_SHORT).show()
+                Toast.makeText(
+                    this,
+                    "Buka pengaturan baterai perangkat secara manual.",
+                    Toast.LENGTH_SHORT
+                ).show()
             }
-        }
-
-        binding.btnSaveApiKey.setOnClickListener {
-            val rawKey = binding.etGeminiApiKey.text?.toString()?.trim().orEmpty()
-            if (rawKey.isEmpty()) {
-                Toast.makeText(this, "Masukkan Gemini API Key terlebih dahulu.", Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
-            }
-            if (securePrefsManager.saveGeminiApiKey(rawKey)) {
-                binding.etGeminiApiKey.setText("")
-                refreshApiKeyStatus()
-                Toast.makeText(this, getString(R.string.toast_api_key_saved), Toast.LENGTH_SHORT).show()
-            } else {
-                Toast.makeText(this, "Gagal mengenkripsi API Key.", Toast.LENGTH_SHORT).show()
-            }
-        }
-
-        binding.btnClearApiKey.setOnClickListener {
-            securePrefsManager.clearGeminiApiKey()
-            binding.etGeminiApiKey.setText("")
-            refreshApiKeyStatus()
-            Toast.makeText(this, getString(R.string.toast_api_key_cleared), Toast.LENGTH_SHORT).show()
-        }
-
-        binding.btnGestureTap.setOnClickListener {
-            selectedGestureStyle = GestureStyle.TAP_TO_TAP
-            renderGestureStyleSegments()
-        }
-
-        binding.btnGestureDrag.setOnClickListener {
-            selectedGestureStyle = GestureStyle.SMOOTH_DRAG
-            renderGestureStyleSegments()
         }
 
         binding.btnSaveAdvancedSettings.setOnClickListener {
@@ -183,6 +410,11 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        binding.headerEngineConsole.setOnClickListener {
+            isConsoleExpanded = !isConsoleExpanded
+            updateConsoleExpansionUi()
+        }
+
         binding.btnResetFen.setOnClickListener {
             binding.etFenInput.setText(DEFAULT_TACTICAL_FEN)
         }
@@ -196,7 +428,117 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun selectAssistModeWithGuide(mode: AssistMode) {
+        val previous = ArcMoveStateHolder.currentState.activeMode
+        ArcMoveStateHolder.setActiveMode(mode)
+        if (!prefsManager.hasSeenModeGuide(mode) || previous != mode) {
+            prefsManager.markModeGuideSeen(mode)
+            showModeGuideDialog(highlightMode = mode)
+        }
+    }
+
+    private fun showModeGuideDialog(highlightMode: AssistMode? = null) {
+        activeGuideDialog?.dismiss()
+
+        val dp = resources.displayMetrics.density
+        val pad = (18 * dp).toInt()
+        val gap = (10 * dp).toInt()
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, (12 * dp).toInt(), pad, (8 * dp).toInt())
+            setBackgroundColor(ContextCompat.getColor(this@MainActivity, R.color.arc_surface))
+        }
+
+        fun addSection(title: String, body: String, highlighted: Boolean) {
+            val sectionCard = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = 10f * dp
+                    setColor(ContextCompat.getColor(this@MainActivity, R.color.arc_bg_dark))
+                    setStroke(
+                        (1.2f * dp).toInt().coerceAtLeast(1),
+                        ContextCompat.getColor(
+                            this@MainActivity,
+                            if (highlighted) R.color.arc_cyan else R.color.arc_border
+                        )
+                    )
+                }
+            }
+            val titleView = TextView(this).apply {
+                text = title
+                textSize = 13f
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                setTextColor(
+                    ContextCompat.getColor(
+                        this@MainActivity,
+                        if (highlighted) R.color.arc_cyan else R.color.arc_text_primary
+                    )
+                )
+            }
+            val bodyView = TextView(this).apply {
+                text = body
+                textSize = 12f
+                setLineSpacing(0f, 1.2f)
+                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.arc_text_secondary))
+                setPadding(0, (4 * dp).toInt(), 0, 0)
+            }
+            sectionCard.addView(titleView)
+            sectionCard.addView(bodyView)
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = gap
+            }
+            container.addView(sectionCard, lp)
+        }
+
+        addSection(
+            title = getString(R.string.guide_mode2_heading),
+            body = getString(R.string.guide_mode2_body),
+            highlighted = highlightMode == AssistMode.ON_DEMAND_CLOCK
+        )
+        addSection(
+            title = getString(R.string.guide_mode1_heading),
+            body = getString(R.string.guide_mode1_body),
+            highlighted = highlightMode == AssistMode.EVERY_TURN
+        )
+        addSection(
+            title = getString(R.string.guide_firefox_heading),
+            body = getString(R.string.guide_firefox_body),
+            highlighted = false
+        )
+
+        val scrollView = ScrollView(this).apply {
+            addView(container)
+        }
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(getString(R.string.guide_dialog_title))
+            .setView(scrollView)
+            .setPositiveButton(getString(R.string.btn_guide_understand), null)
+            .create()
+
+        activeGuideDialog = dialog
+        dialog.show()
+    }
+
+    private fun updateConsoleExpansionUi() {
+        binding.llEngineConsoleBody.visibility = if (isConsoleExpanded) View.VISIBLE else View.GONE
+        binding.tvConsoleToggle.text = getString(
+            if (isConsoleExpanded) R.string.console_toggle_hide else R.string.console_toggle_show
+        )
+    }
+
     private fun sendMovesToArrowOverlay() {
+        if (!licenseManager.isLicenseCurrentlyAuthorized()) {
+            Toast.makeText(this, getString(R.string.toast_license_required), Toast.LENGTH_SHORT).show()
+            runLicenseGateCheck(forceOnline = true)
+            return
+        }
         if (!PermissionHelper.canDrawOverlays(this)) {
             Toast.makeText(this, getString(R.string.toast_overlay_required), Toast.LENGTH_SHORT).show()
             overlayPermissionLauncher.launch(PermissionHelper.createOverlayPermissionIntent(this))
@@ -229,6 +571,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startArcMoveService() {
+        if (!licenseManager.isLicenseCurrentlyAuthorized()) {
+            Toast.makeText(this, getString(R.string.toast_license_required), Toast.LENGTH_SHORT).show()
+            runLicenseGateCheck(forceOnline = true)
+            return
+        }
         if (!PermissionHelper.canDrawOverlays(this)) {
             Toast.makeText(this, getString(R.string.toast_overlay_required), Toast.LENGTH_SHORT).show()
             overlayPermissionLauncher.launch(PermissionHelper.createOverlayPermissionIntent(this))
@@ -239,6 +586,12 @@ class MainActivity : AppCompatActivity() {
             !PermissionHelper.hasNotificationPermission(this)
         ) {
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+
+        val currentMode = ArcMoveStateHolder.currentState.activeMode
+        if (!prefsManager.hasSeenModeGuide(currentMode)) {
+            prefsManager.markModeGuideSeen(currentMode)
+            showModeGuideDialog(highlightMode = currentMode)
         }
 
         FloatingBubbleService.start(this)
@@ -277,19 +630,33 @@ class MainActivity : AppCompatActivity() {
             binding.btnToggleService.setTextColor(ContextCompat.getColor(this, R.color.arc_bg_dark))
         }
 
+        binding.cardDashMode2.setBackgroundResource(
+            if (state.activeMode == AssistMode.ON_DEMAND_CLOCK) {
+                R.drawable.bg_mode_radio_selected
+            } else {
+                R.drawable.bg_mode_radio_unselected
+            }
+        )
+        binding.cardDashMode1.setBackgroundResource(
+            if (state.activeMode == AssistMode.EVERY_TURN) {
+                R.drawable.bg_mode_radio_selected
+            } else {
+                R.drawable.bg_mode_radio_unselected
+            }
+        )
+
         val analysisText = if (state.isAnalysisEnabled) "Aktif" else "Nonaktif"
         val modeText = when (state.activeMode) {
-            AssistMode.EVERY_TURN -> "Mode 1 (Tiap Giliran)"
-            AssistMode.ON_DEMAND_CLOCK -> "Mode 2 (On-Demand/Jam)"
-            AssistMode.AUTO_MOVE -> "Mode 3 (Auto Jalan)"
+            AssistMode.EVERY_TURN -> "Mode 1 (Auto-Detect)"
+            AssistMode.ON_DEMAND_CLOCK -> "Mode 2 (Manual Scan)"
         }
         val sideText = if (state.playerSide == PlayerSide.WHITE) "Putih" else "Hitam"
         val calibrationText = state.calibration?.let { cal ->
             val clockSuffix = if (cal.clockRect != null) " + Jam" else ""
-            "Tersimpan (${cal.boardRect.width()}px$clockSuffix)"
-        } ?: "Belum diatur"
+            "Auto (${cal.boardRect.width()}px$clockSuffix)"
+        } ?: "Auto saat mulai"
         binding.tvLiveStateSummary.text =
-            "Analisis: $analysisText  •  $modeText  •  Sisi: $sideText\nKalibrasi: $calibrationText"
+            "Analisis: $analysisText  •  $modeText  •  Sisi: $sideText\nKalibrasi: $calibrationText  •  Status: ${state.overlayStatusMessage}"
     }
 
     private fun refreshPermissionStatuses() {
@@ -326,91 +693,29 @@ class MainActivity : AppCompatActivity() {
         binding.btnGrantNotification.text = getString(
             if (notifGranted) R.string.btn_open_settings else R.string.btn_grant_permission
         )
-
-        val accessibilityEnabled = PermissionHelper.isAccessibilityServiceEnabled(this)
-        binding.tvAccessibilityStatus.text = getString(
-            if (accessibilityEnabled) R.string.status_granted else R.string.status_missing
-        )
-        binding.tvAccessibilityStatus.setBackgroundResource(
-            if (accessibilityEnabled) R.drawable.bg_badge_ok else R.drawable.bg_badge_missing
-        )
-        binding.tvAccessibilityStatus.setTextColor(
-            ContextCompat.getColor(
-                this,
-                if (accessibilityEnabled) R.color.arc_emerald else R.color.arc_amber
-            )
-        )
-        binding.btnGrantAccessibility.text = getString(
-            if (accessibilityEnabled) R.string.btn_open_settings else R.string.btn_grant_permission
-        )
-    }
-
-    private fun refreshApiKeyStatus() {
-        val hasKey = securePrefsManager.hasGeminiApiKey()
-        binding.tvApiKeyStatus.text = getString(
-            if (hasKey) R.string.status_saved else R.string.status_not_set
-        )
-        binding.tvApiKeyStatus.setBackgroundResource(
-            if (hasKey) R.drawable.bg_badge_ok else R.drawable.bg_badge_missing
-        )
-        binding.tvApiKeyStatus.setTextColor(
-            ContextCompat.getColor(
-                this,
-                if (hasKey) R.color.arc_emerald else R.color.arc_amber
-            )
-        )
-    }
-
-    private fun renderGestureStyleSegments() {
-        val isTap = selectedGestureStyle == GestureStyle.TAP_TO_TAP
-        binding.btnGestureTap.setBackgroundResource(
-            if (isTap) R.drawable.bg_segment_selected else R.drawable.bg_segment_unselected
-        )
-        binding.btnGestureTap.setTextColor(
-            ContextCompat.getColor(this, if (isTap) R.color.arc_bg_dark else R.color.arc_text_primary)
-        )
-        binding.btnGestureDrag.setBackgroundResource(
-            if (!isTap) R.drawable.bg_segment_selected else R.drawable.bg_segment_unselected
-        )
-        binding.btnGestureDrag.setTextColor(
-            ContextCompat.getColor(this, if (!isTap) R.color.arc_bg_dark else R.color.arc_text_primary)
-        )
     }
 
     private fun saveAdvancedSettings() {
         val clockSec = binding.etClockThresholdSec.text?.toString()?.trim()?.toIntOrNull()
-        val minMs = binding.etAutoMoveMinMs.text?.toString()?.trim()?.toLongOrNull()
-        val maxMs = binding.etAutoMoveMaxMs.text?.toString()?.trim()?.toLongOrNull()
-
         if (clockSec == null || clockSec !in 5..300) {
-            Toast.makeText(this, "Ambang batas jam harus antara 5 hingga 300 detik.", Toast.LENGTH_SHORT).show()
-            return
-        }
-        if (minMs == null || maxMs == null || minMs < HumanizedGestureConfig.MIN_ALLOWED_DELAY_MS) {
-            Toast.makeText(this, "Jeda minimum Mode 3 harus minimal 200 ms.", Toast.LENGTH_SHORT).show()
-            return
-        }
-        if (minMs >= maxMs) {
-            Toast.makeText(this, "Jeda minimum harus lebih kecil dari jeda maksimum.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(
+                this,
+                "Ambang batas jam harus antara 5 hingga 300 detik.",
+                Toast.LENGTH_SHORT
+            ).show()
             return
         }
 
         prefsManager.saveClockThresholdSeconds(clockSec)
-        prefsManager.saveHumanizedGestureConfig(
-            HumanizedGestureConfig(
-                minDelayMs = minMs,
-                maxDelayMs = maxMs,
-                gestureStyle = selectedGestureStyle
-            )
-        )
         ArcMoveStateHolder.setClockThresholdSeconds(clockSec)
         Toast.makeText(this, getString(R.string.toast_settings_saved), Toast.LENGTH_SHORT).show()
     }
 
     private fun runStockfishConsoleAnalysis() {
         val fen = binding.etFenInput.text?.toString()?.trim().orEmpty()
-        if (fen.isEmpty()) {
-            binding.tvConsoleStatus.text = "Masukkan string FEN terlebih dahulu."
+        val validation = FenSanityValidator.validate(fen)
+        if (validation is FenValidationResult.Invalid) {
+            binding.tvConsoleStatus.text = "FEN tidak valid: ${validation.reason}"
             binding.tvConsoleStatus.setTextColor(ContextCompat.getColor(this, R.color.arc_amber))
             return
         }
@@ -499,7 +804,10 @@ class MainActivity : AppCompatActivity() {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = resources.displayMetrics.density * 999f
             setColor(ContextCompat.getColor(this@MainActivity, R.color.arc_surface))
-            setStroke((resources.displayMetrics.density * 1.2f).toInt().coerceAtLeast(1), accentColor)
+            setStroke(
+                (resources.displayMetrics.density * 1.2f).toInt().coerceAtLeast(1),
+                accentColor
+            )
         }
         rowBinding.tvWinBadge.background = badgeBg
 
@@ -507,6 +815,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
+        const val EXTRA_OPEN_MODE_GUIDE = "com.arcmove.app.extra.OPEN_MODE_GUIDE"
+        private const val RESUME_VERIFY_COOLDOWN_MS = 60_000L
+
         // Tactical position with Mate-in-1 (h5f7) plus strong centipawn alternatives to verify MultiPV=3.
         private const val DEFAULT_TACTICAL_FEN =
             "r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4"

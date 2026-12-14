@@ -74,11 +74,22 @@ class ScreenCaptureManager(context: Context) {
     private val frameSequenceCounter = AtomicLong(0L)
 
     @Volatile
+    private var forceDecodeNextFrame: Boolean = false
+
+    @Volatile
     var isRunning: Boolean = false
         private set
 
     val frameSequence: Long
         get() = frameSequenceCounter.get()
+
+    /**
+     * Signals the dedicated `ArcMoveCaptureThread` to bypass the 100ms decode throttle for the
+     * very next incoming frame (used right after hiding arrows for guaranteed arrow-free crops).
+     */
+    fun requestFreshFrame() {
+        forceDecodeNextFrame = true
+    }
 
     /**
      * Starts virtual display capture using an already-authorized [projection].
@@ -223,10 +234,13 @@ class ScreenCaptureManager(context: Context) {
     }
 
     /**
-     * Produces a lightweight downscaled grayscale frame from the cached VirtualDisplay buffer
+     * Produces a downscaled grayscale + RGB frame from the cached VirtualDisplay buffer
      * without touching [ImageReader].
+     *
+     * Defaults to `downscaleFactor = 2` (matching the native 2x VirtualDisplay buffer directly
+     * with ZERO extra downscale blur or scaling copy, giving ~2x sharper board edge detection).
      */
-    fun captureDownscaledLumaFrame(downscaleFactor: Int = 4): DownscaledLumaFrame? {
+    fun captureDownscaledLumaFrame(downscaleFactor: Int = 2): DownscaledLumaFrame? {
         if (!isRunning) return null
 
         val targetFullW: Int
@@ -245,20 +259,31 @@ class ScreenCaptureManager(context: Context) {
             if (capW <= 0 || capH <= 0) return null
 
             val factor = downscaleFactor.coerceIn(2, 8)
-            dsW = (targetFullW / factor).coerceAtLeast(32)
-            dsH = (targetFullH / factor).coerceAtLeast(32)
+            val desiredW = (targetFullW / factor).coerceAtLeast(32)
+            val desiredH = (targetFullH / factor).coerceAtLeast(32)
+
+            // Fast-path: when requested resolution is close to the native VirtualDisplay capture
+            // resolution (e.g. factor == 2 on 2x VirtualDisplay), read directly with ZERO scaling.
+            val useDirectNative = kotlin.math.abs(desiredW - capW) <= 4 &&
+                kotlin.math.abs(desiredH - capH) <= 4
+            dsW = if (useDirectNative) capW else desiredW
+            dsH = if (useDirectNative) capH else desiredH
             pixels = IntArray(dsW * dsH)
 
             var croppedScreen: Bitmap? = null
             var scaled: Bitmap? = null
             try {
-                croppedScreen = if (fullBitmap.width != capW) {
-                    Bitmap.createBitmap(fullBitmap, 0, 0, capW, capH)
+                if (useDirectNative) {
+                    fullBitmap.getPixels(pixels, 0, dsW, 0, 0, dsW, dsH)
                 } else {
-                    fullBitmap
+                    croppedScreen = if (fullBitmap.width != capW) {
+                        Bitmap.createBitmap(fullBitmap, 0, 0, capW, capH)
+                    } else {
+                        fullBitmap
+                    }
+                    scaled = Bitmap.createScaledBitmap(croppedScreen!!, dsW, dsH, true)
+                    scaled!!.getPixels(pixels, 0, dsW, 0, 0, dsW, dsH)
                 }
-                scaled = Bitmap.createScaledBitmap(croppedScreen!!, dsW, dsH, false)
-                scaled!!.getPixels(pixels, 0, dsW, 0, 0, dsW, dsH)
             } catch (e: Exception) {
                 Log.w(TAG, "Failed creating downscaled luma frame: ${e.message}")
                 return null
@@ -285,7 +310,8 @@ class ScreenCaptureManager(context: Context) {
             width = dsW,
             height = dsH,
             fullWidth = targetFullW,
-            fullHeight = targetFullH
+            fullHeight = targetFullH,
+            rgb = pixels
         )
     }
 
@@ -314,9 +340,13 @@ class ScreenCaptureManager(context: Context) {
 
         try {
             val now = SystemClock.elapsedRealtime()
+            val forceNow = forceDecodeNextFrame
             // Cap decoding to ~10 FPS (100ms) for snappy Bullet chess latency while dropping excess 60-120Hz frames.
-            if (reusableFrameBitmap != null && now - lastDecodedAtMs < MIN_LISTENER_DECODE_MS) {
+            if (!forceNow && reusableFrameBitmap != null && now - lastDecodedAtMs < MIN_LISTENER_DECODE_MS) {
                 return
+            }
+            if (forceNow) {
+                forceDecodeNextFrame = false
             }
 
             val plane = image.planes.firstOrNull() ?: return

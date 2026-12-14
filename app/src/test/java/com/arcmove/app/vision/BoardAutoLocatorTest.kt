@@ -11,54 +11,95 @@ import kotlin.math.abs
 
 class BoardAutoLocatorTest {
 
+    private fun rgbToLuma(argb: Int): Float {
+        val r = (argb ushr 16) and 0xFF
+        val g = (argb ushr 8) and 0xFF
+        val b = argb and 0xFF
+        return (0.299f * r + 0.587f * g + 0.114f * b) / 255f
+    }
+
     private fun buildSyntheticPhoneFrame(
         fullW: Int = 1080,
         fullH: Int = 2400,
         scale: Int = 4,
+        boardLeftFull: Int = 0,
         boardTopFull: Int = 360,
-        boardSizeFull: Int = 1080
+        boardSizeFull: Int = 1080,
+        lightSqArgb: Int = 0xFFEEEED2.toInt(),
+        darkSqArgb: Int = 0xFF769656.toInt(),
+        browserBgArgb: Int = 0xFF1E1E22.toInt(),
+        firefoxTopBarFull: Int = 0,
+        firefoxBottomBarFull: Int = 0,
+        drawRankDigitsTopLeft: Boolean = true
     ): DownscaledLumaFrame {
         val dsW = fullW / scale
         val dsH = fullH / scale
-        val luma = FloatArray(dsW * dsH) { 0.12f } // Dark app background (Chess.com dark UI)
+        val rgb = IntArray(dsW * dsH) { browserBgArgb }
+        val luma = FloatArray(dsW * dsH) { rgbToLuma(browserBgArgb) }
 
+        fun paintRect(x0: Int, y0: Int, x1: Int, y1: Int, argb: Int) {
+            val lum = rgbToLuma(argb)
+            val cx0 = x0.coerceIn(0, dsW)
+            val cx1 = x1.coerceIn(0, dsW)
+            val cy0 = y0.coerceIn(0, dsH)
+            val cy1 = y1.coerceIn(0, dsH)
+            for (y in cy0 until cy1) {
+                val rowOff = y * dsW
+                for (x in cx0 until cx1) {
+                    rgb[rowOff + x] = argb
+                    luma[rowOff + x] = lum
+                }
+            }
+        }
+
+        // Firefox address/toolbar (top or bottom)
+        if (firefoxTopBarFull > 0) {
+            paintRect(0, 0, dsW, firefoxTopBarFull / scale, 0xFF2B2A33.toInt())
+        }
+        if (firefoxBottomBarFull > 0) {
+            paintRect(0, dsH - firefoxBottomBarFull / scale, dsW, dsH, 0xFF2B2A33.toInt())
+        }
+
+        val bLeft = boardLeftFull / scale
         val bTop = boardTopFull / scale
         val bSize = boardSizeFull / scale
         val sq = bSize / 8f
 
-        // Paint opponent bar above and player bar below (uniform UI bars, not checkerboard).
-        for (y in (bTop - 22).coerceAtLeast(0) until bTop) {
-            for (x in 0 until dsW) luma[y * dsW + x] = 0.20f
-        }
-        for (y in (bTop + bSize) until (bTop + bSize + 22).coerceAtMost(dsH)) {
-            for (x in 0 until dsW) luma[y * dsW + x] = 0.20f
-        }
+        // Opponent bar above and player bar below
+        paintRect(0, bTop - 22, dsW, bTop, 0xFF262421.toInt())
+        paintRect(0, bTop + bSize, dsW, bTop + bSize + 22, 0xFF262421.toInt())
 
-        // Paint 8x8 alternating checkerboard with realistic pieces occupying center of ranks 0,1,6,7.
+        // 8x8 alternating checkerboard with realistic pieces & Chess.com top-left rank digits
         for (r in 0 until 8) {
             val y0 = (bTop + r * sq).toInt()
             val y1 = (bTop + (r + 1) * sq).toInt().coerceAtMost(dsH)
             for (c in 0 until 8) {
-                val x0 = (c * sq).toInt()
-                val x1 = ((c + 1) * sq).toInt().coerceAtMost(dsW)
-                val sqLuma = if ((r + c) % 2 == 0) 0.90f else 0.48f
-                for (y in y0 until y1) {
-                    for (x in x0 until x1) {
-                        luma[y * dsW + x] = sqLuma
-                    }
+                val x0 = (bLeft + c * sq).toInt()
+                val x1 = (bLeft + (c + 1) * sq).toInt().coerceAtMost(dsW)
+                val isLight = (r + c) % 2 == 0
+                val sqColor = if (isLight) lightSqArgb else darkSqArgb
+                paintRect(x0, y0, x1, y1, sqColor)
+
+                // Chess.com draws rank digits '1'..'8' on top-left corner of file a (c == 0)
+                if (drawRankDigitsTopLeft && c == 0) {
+                    val labelColor = if (isLight) darkSqArgb else lightSqArgb
+                    paintRect(
+                        x0 + 1,
+                        y0 + 1,
+                        x0 + ((x1 - x0) * 0.24f).toInt().coerceAtLeast(3),
+                        y0 + ((y1 - y0) * 0.28f).toInt().coerceAtLeast(3),
+                        labelColor
+                    )
                 }
-                // Draw piece center blob on ranks 0, 1 (dark) and 6, 7 (white) leaving corners clean.
+
+                // Draw piece center blob on ranks 0,1 (black) and 6,7 (white)
                 if (r <= 1 || r >= 6) {
-                    val pieceLuma = if (r <= 1) 0.12f else 0.97f
+                    val pieceColor = if (r <= 1) 0xFF1F1F1F.toInt() else 0xFFF8F8F8.toInt()
                     val px0 = x0 + ((x1 - x0) * 0.28f).toInt()
                     val px1 = x0 + ((x1 - x0) * 0.72f).toInt()
                     val py0 = y0 + ((y1 - y0) * 0.25f).toInt()
                     val py1 = y0 + ((y1 - y0) * 0.80f).toInt()
-                    for (y in py0 until py1) {
-                        for (x in px0 until px1) {
-                            luma[y * dsW + x] = pieceLuma
-                        }
-                    }
+                    paintRect(px0, py0, px1, py1, pieceColor)
                 }
             }
         }
@@ -68,13 +109,95 @@ class BoardAutoLocatorTest {
             width = dsW,
             height = dsH,
             fullWidth = fullW,
-            fullHeight = fullH
+            fullHeight = fullH,
+            rgb = rgb
         )
     }
 
     @Test
+    fun `validates board geometry rejecting non-square and undersized boxes`() {
+        // Valid centered 1080x1080 board on 1080x2400 screen
+        assertTrue(
+            BoardAutoLocator.validateBoardGeometry(0, 420, 1080, 1080, 1080, 2400)
+                is CalibrationGeometryResult.Valid
+        )
+        // Valid slight tolerance 1.05 aspect ratio, 80% width
+        assertTrue(
+            BoardAutoLocator.validateBoardGeometry(108, 400, 864, 830, 1080, 2400)
+                is CalibrationGeometryResult.Valid
+        )
+
+        // Reject non-square aspect ratio (< 0.92 and > 1.08)
+        assertTrue(
+            BoardAutoLocator.validateBoardGeometry(0, 400, 1000, 750, 1080, 2400)
+                is CalibrationGeometryResult.Invalid
+        )
+        assertTrue(
+            BoardAutoLocator.validateBoardGeometry(0, 400, 750, 1000, 1080, 2400)
+                is CalibrationGeometryResult.Invalid
+        )
+
+        // Reject undersized board (< 55% of 1080 = 594px)
+        assertTrue(
+            BoardAutoLocator.validateBoardGeometry(250, 500, 520, 520, 1080, 2400)
+                is CalibrationGeometryResult.Invalid
+        )
+
+        // Reject out-of-bounds board
+        assertTrue(
+            BoardAutoLocator.validateBoardGeometry(-10, 400, 900, 900, 1080, 2400)
+                is CalibrationGeometryResult.Invalid
+        )
+        assertTrue(
+            BoardAutoLocator.validateBoardGeometry(0, 1600, 1080, 1080, 1080, 2400)
+                is CalibrationGeometryResult.Invalid
+        )
+    }
+
+    @Test
+    fun `autoLocateBoard detects Chesscom themes with Firefox top and bottom toolbars`() {
+        // 1. Classic Green/Cream with Firefox top toolbar and slight side padding (96% width)
+        val classicGreen = buildSyntheticPhoneFrame(
+            boardLeftFull = 22,
+            boardTopFull = 520,
+            boardSizeFull = 1036,
+            lightSqArgb = 0xFFEEEED2.toInt(),
+            darkSqArgb = 0xFF769656.toInt(),
+            firefoxTopBarFull = 180
+        )
+        val locatedGreen = BoardAutoLocator.autoLocateBoard(classicGreen)
+        assertNotNull("Expected classic green Chess.com board to be auto-located", locatedGreen)
+        assertTrue("Expected top near 520 (±12px), got ${locatedGreen!!.top}", abs(locatedGreen.top - 520) <= 12)
+
+        // 2. Chess.com Blue/Slate theme in Firefox Dark Mode with bottom address bar
+        val blueDark = buildSyntheticPhoneFrame(
+            boardLeftFull = 0,
+            boardTopFull = 340,
+            boardSizeFull = 1080,
+            lightSqArgb = 0xFFDEE3E6.toInt(),
+            darkSqArgb = 0xFF8CA2AD.toInt(),
+            browserBgArgb = 0xFF15141A.toInt(),
+            firefoxBottomBarFull = 200
+        )
+        val locatedBlue = BoardAutoLocator.autoLocateBoard(blueDark)
+        assertNotNull("Expected blue dark-mode board to be auto-located", locatedBlue)
+        assertTrue("Expected top near 340 (±12px), got ${locatedBlue!!.top}", abs(locatedBlue.top - 340) <= 12)
+
+        // 3. Chess.com Brown Wood theme
+        val brownWood = buildSyntheticPhoneFrame(
+            boardLeftFull = 0,
+            boardTopFull = 460,
+            boardSizeFull = 1080,
+            lightSqArgb = 0xFFF0D9B5.toInt(),
+            darkSqArgb = 0xFFB58863.toInt()
+        )
+        val locatedBrown = BoardAutoLocator.autoLocateBoard(brownWood)
+        assertNotNull("Expected brown wood board to be auto-located", locatedBrown)
+        assertTrue("Expected top near 460 (±12px), got ${locatedBrown!!.top}", abs(locatedBrown.top - 460) <= 12)
+    }
+
+    @Test
     fun `locates online board accurately after vertical layout shift from bot calibration`() {
-        // User calibrated on Bot screen at top=560, then entered Online game where board is at top=360.
         val onlineFrame = buildSyntheticPhoneFrame(boardTopFull = 360, boardSizeFull = 1080)
         assertFalse(BoardAutoLocator.isMostlyBlackFrame(onlineFrame))
 
@@ -104,6 +227,7 @@ class BoardAutoLocatorTest {
         )
         assertTrue(BoardAutoLocator.isMostlyBlackFrame(blackFrame))
         assertNull(BoardAutoLocator.locateBoardVertically(blackFrame, 0, 1080))
+        assertNull(BoardAutoLocator.autoLocateBoard(blackFrame))
 
         val uiScreen = DownscaledLumaFrame(
             luma = FloatArray(270 * 600) { idx -> if ((idx / 270) % 40 < 20) 0.15f else 0.25f },
@@ -114,6 +238,7 @@ class BoardAutoLocatorTest {
         )
         assertFalse(BoardAutoLocator.isMostlyBlackFrame(uiScreen))
         assertNull(BoardAutoLocator.locateBoardVertically(uiScreen, 0, 1080))
+        assertNull(BoardAutoLocator.autoLocateBoard(uiScreen))
     }
 
     @Test
@@ -157,4 +282,3 @@ class BoardAutoLocatorTest {
         )
     }
 }
-

@@ -35,15 +35,19 @@ class PieceFeatureEngineTest {
         val fill = if (isWhite) WHITE_FILL else BLACK_FILL
         val outline = if (isWhite) WHITE_OUTLINE else BLACK_ACCENT
 
-        // Build distinct 24x24 silhouette masks for P, N, B, R, Q, K.
+        // Build distinct 32x32 silhouette masks for P, N, B, R, Q, K (centered cleanly inside 32x32).
         val mask = Array(dim) { BooleanArray(dim) }
         fun fillRect(x0: Int, y0: Int, x1: Int, y1: Int) {
-            for (y in y0..y1) {
-                for (x in x0..x1) {
-                    val sx = x + shiftX
-                    val sy = y + shiftY
-                    if (sx in 0 until dim && sy in 0 until dim) {
-                        mask[sy][sx] = true
+            val sx0 = (x0 * dim) / 24
+            val sy0 = (y0 * dim) / 24
+            val sx1 = ((x1 + 1) * dim) / 24 - 1
+            val sy1 = ((y1 + 1) * dim) / 24 - 1
+            for (y in sy0..sy1) {
+                for (x in sx0..sx1) {
+                    val tx = x + shiftX
+                    val ty = y + shiftY
+                    if (tx in 0 until dim && ty in 0 until dim) {
+                        mask[ty][tx] = true
                     }
                 }
             }
@@ -204,5 +208,56 @@ class PieceFeatureEngineTest {
         }
         assertEquals(1, wkCount)
         assertEquals(1, bkCount)
+    }
+
+    @Test
+    fun `distinguishes black pawn from white pawn even on bright light and yellow highlight squares`() {
+        val start = BoardStateTracker.startingBoard()
+        val model = PieceFeatureEngine.trainFromStartingBoard(renderBoardFeatures(start))!!
+
+        // Move Black Pawn to light d5 (3,3) and yellow-highlighted e5 (3,4);
+        // Move White Pawn to dark d4 (4,3) and yellow-highlighted e4 (4,4).
+        val moved = Array(8) { r -> start[r].copyOf() }
+        moved[1][3] = PieceType.EMPTY
+        moved[3][3] = PieceType.BP // Black pawn on LIGHT square
+        moved[1][4] = PieceType.EMPTY
+        moved[3][4] = PieceType.BP // Black pawn on BRIGHT YELLOW highlight
+        moved[6][3] = PieceType.EMPTY
+        moved[4][3] = PieceType.WP // White pawn on DARK square
+        moved[6][4] = PieceType.EMPTY
+        moved[4][4] = PieceType.WP // White pawn on BRIGHT YELLOW highlight
+
+        val highlighted = setOf(1 to 4, 3 to 4, 6 to 4, 4 to 4)
+        val classified = PieceFeatureEngine.classifyBoardFeatures(
+            renderBoardFeatures(moved, highlightedSquares = highlighted),
+            model
+        )
+
+        assertEquals(PieceType.BP, classified[3][3])
+        assertEquals(PieceType.BP, classified[3][4])
+        assertEquals(PieceType.WP, classified[4][3])
+        assertEquals(PieceType.WP, classified[4][4])
+    }
+
+    @Test
+    fun `ignores Chesscom top-left rank digits and bottom-right file letters on empty squares`() {
+        val start = BoardStateTracker.startingBoard()
+        val model = PieceFeatureEngine.trainFromStartingBoard(renderBoardFeatures(start))!!
+
+        // Paint high-contrast coordinate labels in top-left (x=1..5, y=1..6) and bottom-right
+        // (x=26..30, y=25..30) on an EMPTY square — must remain classified as EMPTY!
+        val dim = PieceFeatureEngine.SAMPLE_DIM
+        val emptyWithLabels = IntArray(dim * dim) { LIGHT_SQ }
+        for (y in 1..6) {
+            for (x in 1..5) emptyWithLabels[y * dim + x] = DARK_SQ
+        }
+        for (y in 25..30) {
+            for (x in 26..30) emptyWithLabels[y * dim + x] = DARK_SQ
+        }
+
+        val features = renderBoardFeatures(start)
+        features[3][0] = PieceFeatureEngine.extractFeatures(emptyWithLabels) // empty a5 with rank digit
+        val classified = PieceFeatureEngine.classifyBoardFeatures(features, model)
+        assertEquals(PieceType.EMPTY, classified[3][0])
     }
 }

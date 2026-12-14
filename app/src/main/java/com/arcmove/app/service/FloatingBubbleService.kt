@@ -19,62 +19,60 @@ import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.arcmove.app.R
-import com.arcmove.app.ai.GeminiTacticalCoachClient
-import com.arcmove.app.ai.TacticalCoachResult
 import com.arcmove.app.engine.WinProbabilityCalculator
+import com.arcmove.app.license.LicenseManager
 import com.arcmove.app.model.AnalysisSpeedPreset
 import com.arcmove.app.model.ArcMoveStateHolder
 import com.arcmove.app.model.ArcMoveUiState
 import com.arcmove.app.model.AssistMode
 import com.arcmove.app.model.EngineAnalysisResult
 import com.arcmove.app.model.MoveCandidate
+import com.arcmove.app.model.OverlayStatus
 import com.arcmove.app.model.PlayerSide
 import com.arcmove.app.overlay.ArrowOverlayView
 import com.arcmove.app.overlay.BubbleViewController
-import com.arcmove.app.overlay.CalibrationOverlayView
 import com.arcmove.app.ui.MainActivity
 import com.arcmove.app.ui.ScreenCapturePermissionActivity
 import com.arcmove.app.util.PrefsManager
-import com.arcmove.app.util.SecurePrefsManager
 import com.arcmove.app.vision.AdaptiveTemplateClassifier
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 /**
  * Android 14+ compliant Foreground Service (`specialUse`) hosting:
- * - Touch-through `ArrowOverlayView` (bottom overlay layer)
- * - Floating 56dp bubble & quick-menu popup via `BubbleViewController` (top overlay layer)
- * - Interactive `CalibrationOverlayView` when user launches board & clock calibration
+ * - Touch-through `ArrowOverlayView` (lazy-attached, `alpha <= 0.8f`, `LAYER_TYPE_SOFTWARE`)
+ * - Floating 56dp bubble + concise status pill & Mode 1/Mode 2 quick menu via `BubbleViewController`
  */
 class FloatingBubbleService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var windowManager: WindowManager
     private lateinit var prefsManager: PrefsManager
-    private lateinit var securePrefsManager: SecurePrefsManager
-    private val geminiCoachClient = GeminiTacticalCoachClient()
 
     private var arrowOverlayView: ArrowOverlayView? = null
     private var isArrowOverlayAdded: Boolean = false
-    private var calibrationOverlayView: CalibrationOverlayView? = null
     private var bubbleController: BubbleViewController? = null
     private var notificationManager: NotificationManager? = null
     private var lastNotificationContentText: String? = null
-    private var explanationJob: Job? = null
 
     override fun onCreate() {
         super.onCreate()
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         prefsManager = PrefsManager(applicationContext)
-        securePrefsManager = SecurePrefsManager(applicationContext)
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
         createNotificationChannel()
         startForegroundSafely(ArcMoveStateHolder.currentState)
+
+        // Mandatory Service Guard: never attach overlay without a currently authorized license.
+        if (!LicenseManager.getInstance(applicationContext).isLicenseCurrentlyAuthorized()) {
+            Log.w(TAG, "Overlay blocked: license is not authorized.")
+            stopSelf()
+            return
+        }
 
         if (!Settings.canDrawOverlays(this)) {
             Toast.makeText(this, getString(R.string.toast_overlay_required), Toast.LENGTH_SHORT).show()
@@ -82,7 +80,6 @@ class FloatingBubbleService : Service() {
             return
         }
 
-        // Load persisted calibration, player side & template readiness into StateHolder.
         if (ArcMoveStateHolder.currentState.calibration == null) {
             prefsManager.loadCalibration()?.let { saved ->
                 ArcMoveStateHolder.setCalibration(saved)
@@ -97,8 +94,6 @@ class FloatingBubbleService : Service() {
             )
         }
 
-        // ArrowOverlayView is attached lazily ONLY when move arrows are actively displayed,
-        // keeping WindowManager & SurfaceFlinger free of any full-screen overlay window when idle.
         val controller = BubbleViewController(
             context = this,
             callbacks = object : BubbleViewController.Callbacks {
@@ -107,29 +102,10 @@ class FloatingBubbleService : Service() {
                         val cal = ArcMoveStateHolder.currentState.calibration
                             ?: prefsManager.loadCalibration()?.also { ArcMoveStateHolder.setCalibration(it) }
                         if (cal == null) {
-                            ArcMoveStateHolder.setAnalysisEnabled(false)
-                            Toast.makeText(
-                                this@FloatingBubbleService,
-                                getString(R.string.toast_calibrate_first),
-                                Toast.LENGTH_SHORT
-                            ).show()
+                            // No manual fallback: launch hardened 3x Auto-Calibration directly.
+                            ArcMoveStateHolder.setAnalysisEnabled(true)
+                            launchAutoCalibrateFlow()
                             return
-                        }
-
-                        if (ArcMoveStateHolder.currentState.activeMode == AssistMode.AUTO_MOVE) {
-                            if (!ArcMoveAccessibilityService.isServiceConnected) {
-                                ArcMoveStateHolder.setAnalysisEnabled(false)
-                                Toast.makeText(
-                                    this@FloatingBubbleService,
-                                    getString(R.string.toast_accessibility_required),
-                                    Toast.LENGTH_LONG
-                                ).show()
-                                return
-                            }
-                            // Clear any stale target lock & FEN dedupe from previous sessions;
-                            // targetChessPackageName locks automatically once the live chess board is detected.
-                            ArcMoveAccessibilityService.clearTargetPackage()
-                            ArcMoveAccessibilityService.resetLastExecutedFen()
                         }
 
                         ArcMoveStateHolder.setAnalysisEnabled(true)
@@ -137,8 +113,8 @@ class FloatingBubbleService : Service() {
                             ScreenCapturePermissionActivity.launch(this@FloatingBubbleService)
                         }
                     } else {
-                        ArcMoveAccessibilityService.cancelAllGesturesInstant()
                         ArcMoveStateHolder.setAnalysisEnabled(false)
+                        ArcMoveStateHolder.setLatestResult(null)
                         if (ArcMoveStateHolder.currentState.isCaptureRunning) {
                             ScreenCaptureService.stop(this@FloatingBubbleService)
                         }
@@ -156,37 +132,25 @@ class FloatingBubbleService : Service() {
                 }
 
                 override fun onSelectAssistMode(mode: AssistMode) {
-                    if (mode == AssistMode.AUTO_MOVE && !ArcMoveAccessibilityService.isServiceConnected) {
-                        Toast.makeText(
-                            this@FloatingBubbleService,
-                            getString(R.string.toast_accessibility_required),
-                            Toast.LENGTH_LONG
-                        ).show()
-                    }
-                    if (mode != AssistMode.AUTO_MOVE) {
-                        ArcMoveAccessibilityService.cancelAllGesturesInstant()
-                    } else if (ArcMoveStateHolder.currentState.isAnalysisEnabled) {
-                        ArcMoveAccessibilityService.lockTargetPackageIfUnset()
-                    }
+                    val prev = ArcMoveStateHolder.currentState.activeMode
                     ArcMoveStateHolder.setActiveMode(mode)
+                    if (prev != mode || !prefsManager.hasSeenModeGuide(mode)) {
+                        prefsManager.markModeGuideSeen(mode)
+                        val tip = when (mode) {
+                            AssistMode.EVERY_TURN ->
+                                "Mode 1 (Auto-Detect): Jangan scroll halaman Firefox saat bermain & tunggu animasi bidak berhenti."
+                            AssistMode.ON_DEMAND_CLOCK ->
+                                "Mode 2 (Manual Scan): Ketuk gelembung kapan saja untuk pindai ulang papan aktual (tahan = menu)."
+                        }
+                        Toast.makeText(this@FloatingBubbleService, tip, Toast.LENGTH_LONG).show()
+                    }
                 }
 
-                override fun onCalibrateClicked() {
-                    showCalibrationOverlay()
+                override fun onRecalibrateAutoClicked() {
+                    launchAutoCalibrateFlow()
                 }
 
                 override fun onLearnStartingBoardClicked() {
-                    val cal = ArcMoveStateHolder.currentState.calibration
-                        ?: prefsManager.loadCalibration()?.also { ArcMoveStateHolder.setCalibration(it) }
-                    if (cal == null) {
-                        Toast.makeText(
-                            this@FloatingBubbleService,
-                            getString(R.string.toast_calibrate_first),
-                            Toast.LENGTH_SHORT
-                        ).show()
-                        return
-                    }
-
                     if (ArcMoveStateHolder.currentState.isCaptureRunning) {
                         ScreenCaptureService.requestLearnStartingBoard(this@FloatingBubbleService)
                     } else {
@@ -201,13 +165,13 @@ class FloatingBubbleService : Service() {
                     val cal = ArcMoveStateHolder.currentState.calibration
                         ?: prefsManager.loadCalibration()?.also { ArcMoveStateHolder.setCalibration(it) }
                     if (cal == null) {
-                        Toast.makeText(
-                            this@FloatingBubbleService,
-                            getString(R.string.toast_calibrate_first),
-                            Toast.LENGTH_SHORT
-                        ).show()
+                        launchAutoCalibrateFlow()
                         return
                     }
+
+                    // Mode 2 Force Reset immediately before triggering scan.
+                    ArcMoveStateHolder.setLatestResult(null)
+                    ArcMoveStateHolder.setOverlayStatus(OverlayStatus.SCANNING)
 
                     if (ArcMoveStateHolder.currentState.isCaptureRunning) {
                         ScreenCaptureService.requestScanNow(this@FloatingBubbleService)
@@ -220,31 +184,21 @@ class FloatingBubbleService : Service() {
                     }
                 }
 
-                override fun onTestDefaultArrowsClicked() {
-                    triggerDefaultTestArrows()
+                override fun onModeGuideClicked() {
+                    val intent = Intent(this@FloatingBubbleService, MainActivity::class.java).apply {
+                        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                        putExtra(MainActivity.EXTRA_OPEN_MODE_GUIDE, true)
+                    }
+                    startActivity(intent)
                 }
 
-                override fun onExplainTacticClicked() {
-                    requestTacticalExplanation()
+                override fun onRestartProjectionClicked() {
+                    ArcMoveStateHolder.setAnalysisEnabled(true)
+                    ScreenCapturePermissionActivity.launch(this@FloatingBubbleService)
                 }
 
                 override fun onCloseArcMoveClicked() {
-                    ArcMoveAccessibilityService.cancelAllGesturesInstant()
                     stopSelf()
-                }
-
-                override fun onAutoMoveKillSwitch() {
-                    // Instant Kill Switch (< 50ms): cancel all gesture coroutines synchronously first.
-                    ArcMoveAccessibilityService.cancelAllGesturesInstant()
-                    ArcMoveStateHolder.triggerAutoMoveKillSwitch()
-                    if (ArcMoveStateHolder.currentState.isCaptureRunning) {
-                        ScreenCaptureService.stop(this@FloatingBubbleService)
-                    }
-                    Toast.makeText(
-                        this@FloatingBubbleService,
-                        getString(R.string.toast_automove_killswitch),
-                        Toast.LENGTH_SHORT
-                    ).show()
                 }
             }
         )
@@ -268,13 +222,18 @@ class FloatingBubbleService : Service() {
 
         serviceScope.launch(Dispatchers.Main.immediate) {
             ArcMoveStateHolder.arrowsTemporarilyHidden.collect { hidden ->
-                arrowOverlayView?.setTemporarilyHidden(hidden || calibrationOverlayView != null)
+                arrowOverlayView?.setTemporarilyHidden(hidden)
             }
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        if (!LicenseManager.getInstance(applicationContext).isLicenseCurrentlyAuthorized()) {
+            Log.w(TAG, "FloatingBubbleService stopped by Service Guard: license unauthorized.")
             stopSelf()
             return START_NOT_STICKY
         }
@@ -287,13 +246,10 @@ class FloatingBubbleService : Service() {
     }
 
     override fun onDestroy() {
-        explanationJob?.cancel()
-        ArcMoveAccessibilityService.cancelAllGesturesInstant()
         serviceScope.cancel()
         if (ArcMoveStateHolder.currentState.isCaptureRunning) {
             ScreenCaptureService.stop(this)
         }
-        dismissCalibrationOverlay()
         detachArrowOverlay()
         bubbleController?.detach()
         bubbleController = null
@@ -303,96 +259,23 @@ class FloatingBubbleService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun requestTacticalExplanation() {
-        val state = ArcMoveStateHolder.currentState
-        val analysis = state.latestResult
-        if (analysis == null || analysis.candidates.isEmpty()) {
-            return
-        }
-
-        val apiKey = securePrefsManager.getGeminiApiKey()
-        if (apiKey.isNullOrBlank()) {
-            ArcMoveStateHolder.setTacticalExplanation(
-                explanation = getString(R.string.toast_api_key_missing),
-                loading = false
-            )
-            Toast.makeText(this, getString(R.string.toast_api_key_missing), Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        explanationJob?.cancel()
-        ArcMoveStateHolder.setTacticalExplanation(explanation = null, loading = true)
-
-        explanationJob = serviceScope.launch {
-            val result = geminiCoachClient.explainPosition(
-                apiKey = apiKey,
-                analysisResult = analysis,
-                playerSide = state.playerSide
-            )
-
-            // Ignore stale response if a newer FEN analysis replaced latestResult while loading.
-            if (ArcMoveStateHolder.currentState.latestResult?.timestampMs != analysis.timestampMs) {
-                return@launch
-            }
-
-            when (result) {
-                is TacticalCoachResult.Success -> {
-                    ArcMoveStateHolder.setTacticalExplanation(
-                        explanation = result.explanation,
-                        loading = false
-                    )
-                }
-
-                is TacticalCoachResult.MissingApiKey -> {
-                    ArcMoveStateHolder.setTacticalExplanation(
-                        explanation = getString(R.string.toast_api_key_missing),
-                        loading = false
-                    )
-                }
-
-                is TacticalCoachResult.NetworkError -> {
-                    ArcMoveStateHolder.setTacticalExplanation(
-                        explanation = result.message,
-                        loading = false
-                    )
-                }
-            }
-        }
-    }
-
-    private fun triggerDefaultTestArrows() {
-        val calibration = ArcMoveStateHolder.currentState.calibration
-            ?: prefsManager.loadCalibration()?.also { ArcMoveStateHolder.setCalibration(it) }
-
-        if (calibration == null) {
-            Toast.makeText(
+    private fun launchAutoCalibrateFlow() {
+        ArcMoveStateHolder.setLatestResult(null)
+        ArcMoveStateHolder.setOverlayStatus(OverlayStatus.CALIBRATING)
+        if (ArcMoveStateHolder.currentState.isCaptureRunning) {
+            ScreenCaptureService.requestAutoCalibrate(this)
+        } else {
+            ScreenCapturePermissionActivity.launch(
                 this,
-                getString(R.string.toast_calibrate_first),
-                Toast.LENGTH_SHORT
-            ).show()
-            return
+                pendingAction = ScreenCaptureService.ACTION_AUTO_CALIBRATE
+            )
         }
-
-        val demoResult = createStandardOpeningDemoResult()
-        ArcMoveStateHolder.setLatestResult(demoResult)
-        ArcMoveStateHolder.setAnalysisEnabled(true)
-
-        Toast.makeText(
-            this,
-            getString(R.string.toast_demo_arrows_sent),
-            Toast.LENGTH_SHORT
-        ).show()
     }
 
     private fun renderArrowsForState(state: ArcMoveUiState) {
         val calibration = state.calibration
         val candidates = state.latestResult?.candidates.orEmpty()
         val shouldShow = state.isAnalysisEnabled && calibration != null && candidates.isNotEmpty()
-
-        Log.d(
-            TAG,
-            "renderArrowsForState: enabled=${state.isAnalysisEnabled}, hasCal=${calibration != null}, candidates=${candidates.size}, side=${state.playerSide}"
-        )
 
         if (shouldShow) {
             val overlay = ensureArrowOverlayAttached() ?: return
@@ -401,10 +284,7 @@ class FloatingBubbleService : Service() {
                 playerSide = state.playerSide,
                 candidates = candidates
             )
-            // Keep bubble above the newly attached full-screen arrow layer if needed.
-            overlay.setTemporarilyHidden(
-                ArcMoveStateHolder.arrowsTemporarilyHidden.value || calibrationOverlayView != null
-            )
+            overlay.setTemporarilyHidden(ArcMoveStateHolder.arrowsTemporarilyHidden.value)
         } else {
             arrowOverlayView?.clearArrows()
             detachArrowOverlay()
@@ -425,48 +305,6 @@ class FloatingBubbleService : Service() {
         } else {
             null
         }
-    }
-
-    private fun showCalibrationOverlay() {
-        if (calibrationOverlayView != null) return
-
-        arrowOverlayView?.setTemporarilyHidden(true)
-
-        val currentCalibration = ArcMoveStateHolder.currentState.calibration
-            ?: prefsManager.loadCalibration()
-
-        val view = CalibrationOverlayView(
-            context = this,
-            initialCalibration = currentCalibration,
-            onSave = { savedCalibration ->
-                prefsManager.saveCalibration(savedCalibration)
-                ArcMoveStateHolder.setCalibration(savedCalibration)
-                if (ArcMoveStateHolder.currentState.latestResult != null) {
-                    ArcMoveStateHolder.setAnalysisEnabled(true)
-                }
-                dismissCalibrationOverlay()
-                Toast.makeText(
-                    this,
-                    getString(R.string.toast_calibration_saved),
-                    Toast.LENGTH_SHORT
-                ).show()
-            },
-            onCancel = {
-                dismissCalibrationOverlay()
-            }
-        )
-
-        if (safeAddOverlayView(view, CalibrationOverlayView.createLayoutParams())) {
-            calibrationOverlayView = view
-        } else {
-            arrowOverlayView?.setTemporarilyHidden(false)
-        }
-    }
-
-    private fun dismissCalibrationOverlay() {
-        calibrationOverlayView?.let { safeRemoveOverlayView(it) }
-        calibrationOverlayView = null
-        arrowOverlayView?.setTemporarilyHidden(false)
     }
 
     private fun detachArrowOverlay() {
@@ -527,18 +365,17 @@ class FloatingBubbleService : Service() {
         try {
             notificationManager?.notify(NOTIFICATION_ID, buildNotification(state))
         } catch (_: SecurityException) {
-            // POST_NOTIFICATIONS might be revoked by user; do not crash service.
+            // POST_NOTIFICATIONS might be revoked; do not crash service.
         }
     }
 
     private fun buildNotificationContentText(state: ArcMoveUiState): String {
         val modeLabel = when (state.activeMode) {
-            AssistMode.EVERY_TURN -> "Mode 1"
-            AssistMode.ON_DEMAND_CLOCK -> "Mode 2"
-            AssistMode.AUTO_MOVE -> "Mode 3"
+            AssistMode.EVERY_TURN -> "Mode 1 (Auto)"
+            AssistMode.ON_DEMAND_CLOCK -> "Mode 2 (Manual)"
         }
         val sideLabel = if (state.playerSide == PlayerSide.WHITE) "Putih" else "Hitam"
-        val statusLabel = if (state.isAnalysisEnabled) "Analisis Aktif" else "Siaga"
+        val statusLabel = if (state.isAnalysisEnabled) state.overlayStatus.defaultLabel else "Siaga"
         return "$statusLabel • $modeLabel • $sideLabel"
     }
 
@@ -608,10 +445,6 @@ class FloatingBubbleService : Service() {
             context.stopService(Intent(context, FloatingBubbleService::class.java))
         }
 
-        /**
-         * Standard starting position with 3 representative candidates (Rank 1 knight L-move
-         * + Rank 2 & Rank 3 straight moves) for immediate overlay verification.
-         */
         fun createStandardOpeningDemoResult(): EngineAnalysisResult {
             return EngineAnalysisResult(
                 fen = STANDARD_START_FEN,
@@ -647,6 +480,6 @@ class FloatingBubbleService : Service() {
         }
 
         private const val STANDARD_START_FEN =
-            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 4 4"
     }
 }

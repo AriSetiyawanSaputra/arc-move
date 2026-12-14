@@ -14,9 +14,8 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
- * Local encrypted secret storage using Android Keystore (`AES/GCM/NoPadding`) + SharedPreferences.
- * Avoids deprecated `security-crypto` wrappers while keeping the user's Gemini API Key encrypted
- * at rest. NEVER prints API keys or plaintext values to Logcat.
+ * Local encrypted key-value storage using Android Keystore (`AES/GCM/NoPadding`) + SharedPreferences.
+ * Avoids deprecated `security-crypto` wrappers and NEVER prints plaintext secrets to Logcat.
  */
 class SecurePrefsManager(context: Context) {
 
@@ -25,10 +24,10 @@ class SecurePrefsManager(context: Context) {
         Context.MODE_PRIVATE
     )
 
-    fun saveGeminiApiKey(apiKey: String): Boolean {
-        val trimmed = apiKey.trim()
-        if (trimmed.isEmpty()) {
-            clearGeminiApiKey()
+    fun putEncryptedString(key: String, value: String?): Boolean {
+        val trimmed = value?.trim()
+        if (trimmed.isNullOrEmpty()) {
+            remove(key)
             return true
         }
         return try {
@@ -39,19 +38,19 @@ class SecurePrefsManager(context: Context) {
             val encrypted = cipher.doFinal(trimmed.toByteArray(StandardCharsets.UTF_8))
 
             prefs.edit()
-                .putString(KEY_API_KEY_IV, Base64.encodeToString(iv, Base64.NO_WRAP))
-                .putString(KEY_API_KEY_CIPHER, Base64.encodeToString(encrypted, Base64.NO_WRAP))
+                .putString("${key}_iv", Base64.encodeToString(iv, Base64.NO_WRAP))
+                .putString("${key}_ct", Base64.encodeToString(encrypted, Base64.NO_WRAP))
                 .apply()
             true
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to encrypt Gemini API key: ${e.javaClass.simpleName}")
+            Log.e(TAG, "Failed to encrypt value for key=$key: ${e.javaClass.simpleName}")
             false
         }
     }
 
-    fun getGeminiApiKey(): String? {
-        val ivB64 = prefs.getString(KEY_API_KEY_IV, null) ?: return null
-        val cipherB64 = prefs.getString(KEY_API_KEY_CIPHER, null) ?: return null
+    fun getEncryptedString(key: String): String? {
+        val ivB64 = prefs.getString("${key}_iv", null) ?: return null
+        val cipherB64 = prefs.getString("${key}_ct", null) ?: return null
 
         return try {
             val iv = Base64.decode(ivB64, Base64.NO_WRAP)
@@ -62,21 +61,20 @@ class SecurePrefsManager(context: Context) {
             val plainBytes = cipher.doFinal(encrypted)
             String(plainBytes, StandardCharsets.UTF_8).takeIf { it.isNotBlank() }
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to decrypt stored Gemini API key: ${e.javaClass.simpleName}")
+            Log.w(TAG, "Failed to decrypt value for key=$key: ${e.javaClass.simpleName}")
             null
         }
     }
 
-    fun hasGeminiApiKey(): Boolean {
-        return !prefs.getString(KEY_API_KEY_CIPHER, null).isNullOrBlank() &&
-            !prefs.getString(KEY_API_KEY_IV, null).isNullOrBlank()
+    fun remove(key: String) {
+        prefs.edit()
+            .remove("${key}_iv")
+            .remove("${key}_ct")
+            .apply()
     }
 
-    fun clearGeminiApiKey() {
-        prefs.edit()
-            .remove(KEY_API_KEY_IV)
-            .remove(KEY_API_KEY_CIPHER)
-            .apply()
+    fun clearAll() {
+        prefs.edit().clear().apply()
     }
 
     private fun getOrCreateSecretKey(): SecretKey {
@@ -103,12 +101,9 @@ class SecurePrefsManager(context: Context) {
     companion object {
         private const val TAG = "SecurePrefsManager"
         private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
-        private const val KEY_ALIAS = "arcmove_gemini_aes_key"
+        private const val KEY_ALIAS = "arcmove_secure_aes_key"
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
         private const val GCM_TAG_LENGTH_BITS = 128
-
         private const val SECURE_PREFS_NAME = "arcmove_secure_prefs"
-        private const val KEY_API_KEY_IV = "gemini_key_iv"
-        private const val KEY_API_KEY_CIPHER = "gemini_key_cipher"
     }
 }

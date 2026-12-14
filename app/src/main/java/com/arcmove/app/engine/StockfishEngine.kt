@@ -8,8 +8,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -28,7 +26,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Local ARM64 Stockfish UCI bridge running `${nativeLibraryDir}/libstockfish.so`
- * via ProcessBuilder on Dispatchers.IO with Mutex-protected stream I/O.
+ * via ProcessBuilder on Dispatchers.IO with Mutex-protected stream I/O and
+ * a strict 3,500 ms watchdog + automatic process restart & 1x retry.
  */
 class StockfishEngine(context: Context) {
 
@@ -37,6 +36,10 @@ class StockfishEngine(context: Context) {
     private val writerLock = Any()
     private val isSearching = AtomicBoolean(false)
     private val teardownScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val watchdogCoordinator = StockfishWatchdogCoordinator(
+        watchdogTimeoutMs = WATCHDOG_TIMEOUT_MS,
+        maxRecoverableRetries = 1
+    )
 
     @Volatile
     private var process: Process? = null
@@ -61,140 +64,140 @@ class StockfishEngine(context: Context) {
     }
 
     /**
-     * Analyzes [fen] with MultiPV=3 for [moveTimeMs] milliseconds.
-     * If a previous analysis is currently running, sends `stop` first so the new
-     * request starts cleanly without stream collision.
-     *
-     * Never throws unhandled process exceptions; on engine failure returns an empty
-     * candidate list and updates [lastError].
+     * Immediately sends `stop` to any active Stockfish search (used by Mode 2 Force Reset
+     * so a fresh manual scan never waits behind a previous calculation).
+     */
+    suspend fun stopCurrentSearch() {
+        if (isSearching.get()) {
+            withContext(Dispatchers.IO) {
+                sendCommandRaw("stop")
+            }
+        }
+    }
+
+    /**
+     * Analyzes [fen] with MultiPV=3 for [moveTimeMs] milliseconds after validating FEN sanity.
+     * Protected by [StockfishWatchdogCoordinator]: if `bestmove` does not arrive within 3,500 ms
+     * or the native stream dies/EOF, sends `stop`, restarts `libstockfish.so`, and retries once.
      */
     suspend fun analyzeFen(
         fen: String,
         moveTimeMs: Long = DEFAULT_MOVE_TIME_MS
     ): EngineAnalysisResult {
         val sanitizedFen = fen.trim()
-        if (sanitizedFen.isEmpty() || sanitizedFen.contains('\n') || sanitizedFen.contains('\r')) {
-            _lastError.value = "Format FEN tidak valid."
-            return emptyResult(sanitizedFen)
+        when (val check = FenSanityValidator.validate(sanitizedFen)) {
+            is FenValidationResult.Invalid -> {
+                _lastError.value = check.reason
+                return emptyResult(sanitizedFen)
+            }
+            is FenValidationResult.Valid -> Unit
         }
 
         val clampedMoveTime = moveTimeMs.coerceIn(MIN_MOVE_TIME_MS, MAX_MOVE_TIME_MS)
 
-        // If another search is active, ask Stockfish to stop immediately so uciMutex unlocks promptly.
-        if (isSearching.get()) {
-            withContext(Dispatchers.IO) {
-                sendCommandRaw("stop")
-            }
-        }
+        // Interrupt any active search immediately so uciMutex unlocks promptly.
+        stopCurrentSearch()
 
         return withContext(Dispatchers.IO) {
             uciMutex.withLock {
-                // Retry once with a fresh Stockfish process if the native stream hits an unexpected EOF.
-                for (attempt in 0..1) {
-                    val outcome = runSingleAnalysisLocked(sanitizedFen, clampedMoveTime)
-                    if (outcome != null) {
-                        return@withLock outcome
+                val (result, errorMsg) = watchdogCoordinator.executeWithWatchdog(
+                    fen = sanitizedFen,
+                    onSendStop = { sendCommandRaw("stop") },
+                    onRestartProcess = {
+                        Log.w(TAG, "Stockfish watchdog/EOF triggered; restarting libstockfish.so.")
+                        destroyProcessLocked()
+                    },
+                    onRunAttempt = {
+                        runSingleAttemptLocked(sanitizedFen, clampedMoveTime)
                     }
-                    if (attempt == 0) {
-                        Log.w(TAG, "Stockfish stream ended unexpectedly; restarting engine for retry.")
+                )
+
+                if (result != null) {
+                    _lastError.value = if (result.candidates.isEmpty()) {
+                        "Tidak ada langkah legal yang ditemukan untuk posisi FEN ini."
+                    } else {
+                        null
                     }
+                    result
+                } else {
+                    _lastError.value = errorMsg ?: "Gagal menganalisis posisi dengan Stockfish."
+                    emptyResult(sanitizedFen)
                 }
-                emptyResult(sanitizedFen)
             }
         }
     }
 
-    /**
-     * Runs one locked analysis cycle. Returns null ONLY when a recoverable EOF/IO error
-     * occurred so the caller can restart Stockfish and retry once.
-     */
-    private suspend fun runSingleAnalysisLocked(
+    private suspend fun runSingleAttemptLocked(
         sanitizedFen: String,
         clampedMoveTime: Long
-    ): EngineAnalysisResult? {
-        return try {
-            if (!ensureInitializedLocked()) {
-                return emptyResult(sanitizedFen)
+    ): EngineAttemptOutcome {
+        val binary = getBinaryFile()
+        if (!binary.exists()) {
+            return EngineAttemptOutcome.FatalFailure(
+                "Binary $BINARY_NAME tidak ditemukan di ${binary.parent}. Pastikan perangkat berarsitektur arm64-v8a."
+            )
+        }
+
+        if (!ensureInitializedLocked()) {
+            val err = _lastError.value ?: "Gagal menginisialisasi proses Stockfish."
+            val isFatal = err.contains("tidak kompatibel", ignoreCase = true) ||
+                err.contains("ditolak OS", ignoreCase = true)
+            return if (isFatal) {
+                EngineAttemptOutcome.FatalFailure(err)
+            } else {
+                EngineAttemptOutcome.RecoverableFailure(err)
+            }
+        }
+
+        if (!waitForReadyLocked()) {
+            return EngineAttemptOutcome.RecoverableFailure(
+                "Stockfish tidak merespons sinkronisasi isready."
+            )
+        }
+
+        val accumulator = UciParser.Accumulator(maxCandidates = MULTI_PV)
+        isSearching.set(true)
+        try {
+            sendCommandLocked("position fen $sanitizedFen")
+            sendCommandLocked("go movetime $clampedMoveTime")
+
+            val currentReader = reader ?: throw IOException("Stream pembaca Stockfish tertutup.")
+            while (kotlinx.coroutines.currentCoroutineContext().isActive) {
+                val line = currentReader.readLine()
+                    ?: return EngineAttemptOutcome.RecoverableFailure(
+                        "Proses Stockfish berhenti secara tak terduga (EOF)."
+                    )
+                accumulator.processLine(line)
+                if (line.trim().startsWith("bestmove ")) {
+                    break
+                }
             }
 
-            _lastError.value = null
-
-            // Sync before starting a new search so no stale output remains in the buffer.
-            if (!waitForReadyLocked()) {
-                destroyProcessLocked()
-                _lastError.value = "Stockfish tidak merespons sinkronisasi isready."
-                return null
-            }
-
-            val accumulator = UciParser.Accumulator(maxCandidates = MULTI_PV)
-            isSearching.set(true)
-            try {
-                coroutineScope {
-                    val watchdog = launch {
-                        delay(clampedMoveTime + WATCHDOG_EXTRA_MS)
-                        if (isSearching.get()) {
-                            Log.w(TAG, "Stockfish search exceeded watchdog; sending stop.")
-                            sendCommandRaw("stop")
-                            delay(WATCHDOG_KILL_GRACE_MS)
-                            if (isSearching.get()) {
-                                Log.e(TAG, "Stockfish did not stop after watchdog; destroying process.")
-                                destroyProcessLocked()
-                            }
-                        }
-                    }
-
-                    try {
-                        sendCommandLocked("position fen $sanitizedFen")
-                        sendCommandLocked("go movetime $clampedMoveTime")
-
-                        val currentReader = reader ?: throw IOException("Stream pembaca Stockfish tertutup.")
-                        while (kotlinx.coroutines.currentCoroutineContext().isActive) {
-                            val line = currentReader.readLine()
-                            if (line == null) {
-                                destroyProcessLocked()
-                                _lastError.value = "Proses Stockfish berhenti secara tak terduga."
-                                return@coroutineScope null
-                            }
-                            accumulator.processLine(line)
-                            if (line.trim().startsWith("bestmove ")) {
-                                break
-                            }
-                        }
-
-                        if (!kotlinx.coroutines.currentCoroutineContext().isActive) {
-                            sendCommandRaw("stop")
-                            throw CancellationException("Analisis Stockfish dibatalkan.")
-                        }
-                        Unit
-                    } finally {
-                        watchdog.cancel()
-                    }
-                } ?: return null
-            } catch (e: CancellationException) {
+            if (!kotlinx.coroutines.currentCoroutineContext().isActive) {
                 sendCommandRaw("stop")
-                throw e
-            } finally {
-                isSearching.set(false)
+                throw CancellationException("Analisis Stockfish dibatalkan.")
             }
 
             val parsed = accumulator.build()
-            if (parsed.candidates.isEmpty()) {
-                _lastError.value = "Tidak ada langkah legal yang ditemukan untuk posisi FEN ini."
-            }
-
-            EngineAnalysisResult(
-                fen = sanitizedFen,
-                candidates = parsed.candidates,
-                depth = parsed.maxDepth,
-                timestampMs = System.currentTimeMillis()
+            return EngineAttemptOutcome.Completed(
+                EngineAnalysisResult(
+                    fen = sanitizedFen,
+                    candidates = parsed.candidates,
+                    depth = parsed.maxDepth,
+                    timestampMs = System.currentTimeMillis()
+                )
             )
-        } catch (e: CancellationException) {
-            throw e
+        } catch (ce: CancellationException) {
+            sendCommandRaw("stop")
+            throw ce
+        } catch (e: IOException) {
+            return EngineAttemptOutcome.RecoverableFailure(
+                "Stream I/O Stockfish terputus: ${e.message ?: "IOException"}"
+            )
         } catch (e: Exception) {
-            Log.e(TAG, "Stockfish analysis failed: ${e.message}")
-            destroyProcessLocked()
-            _lastError.value = buildFriendlyError(e)
-            emptyResult(sanitizedFen)
+            return EngineAttemptOutcome.RecoverableFailure(buildFriendlyError(e))
+        } finally {
+            isSearching.set(false)
         }
     }
 
@@ -202,11 +205,7 @@ class StockfishEngine(context: Context) {
      * Stops any ongoing search, sends `quit`, closes streams, and destroys the native process.
      */
     suspend fun shutdown() {
-        if (isSearching.get()) {
-            withContext(Dispatchers.IO) {
-                sendCommandRaw("stop")
-            }
-        }
+        stopCurrentSearch()
         withContext(Dispatchers.IO) {
             uciMutex.withLock {
                 destroyProcessLocked()
@@ -253,7 +252,7 @@ class StockfishEngine(context: Context) {
             reader = BufferedReader(InputStreamReader(startedProcess.inputStream))
             writer = BufferedWriter(OutputStreamWriter(startedProcess.outputStream))
 
-            // Mandatory UCI initialization sequence (PRD.md & AGENTS.md)
+            // Mandatory UCI initialization sequence (AGENTS.md §4)
             sendCommandLocked("uci")
             if (!readUntilTokenLocked("uciok")) {
                 destroyProcessLocked()
@@ -387,9 +386,8 @@ class StockfishEngine(context: Context) {
         private const val MULTI_PV = 3
         private const val DEFAULT_MOVE_TIME_MS = 600L
         private const val MIN_MOVE_TIME_MS = 100L
-        private const val MAX_MOVE_TIME_MS = 10_000L
-        private const val WATCHDOG_EXTRA_MS = 2_500L
-        private const val WATCHDOG_KILL_GRACE_MS = 1_000L
+        private const val MAX_MOVE_TIME_MS = 3_000L
+        const val WATCHDOG_TIMEOUT_MS = 3_500L
         private const val MAX_HANDSHAKE_LINES = 500
     }
 }

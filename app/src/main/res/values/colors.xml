@@ -15,6 +15,9 @@
 
     <color name="arc_cyan">#FF00D2FF</color>
     <color name="arc_cyan_tint">#2200D2FF</color>
+    <color name="arc_blue_primary">#FF2563EB</color>
+    <color name="arc_blue_accent">#FF38BDF8</color>
+    <color name="arc_blue_tint">#222563EB</color>
     <color name="arc_gold">#FFFFD000</color>
     <color name="arc_gold_tint">#22FFD000</color>
     <color name="arc_coral">#FFFF5E5E</color>

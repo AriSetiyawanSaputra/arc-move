@@ -58,15 +58,33 @@ class PixelDiffGate(
         baselineThumbnail = null
     }
 
+    /**
+     * Strict 8x8 inner-ROI extraction: trims a 2% outer border around the board crop so outer
+     * board frames, Chess.com clocks/avatars, and Firefox toolbar edges NEVER leak into the
+     * 8x8 per-square luminance diff.
+     */
     private fun extractLumaThumbnail(source: Bitmap): IntArray {
         val pixels = IntArray(THUMB_DIM * THUMB_DIM)
+        var innerCrop: Bitmap? = null
         var scaled: Bitmap? = null
         try {
-            scaled = Bitmap.createScaledBitmap(source, THUMB_DIM, THUMB_DIM, false)
+            val insetX = (source.width * ROI_OUTER_INSET_RATIO).toInt().coerceAtLeast(0)
+            val insetY = (source.height * ROI_OUTER_INSET_RATIO).toInt().coerceAtLeast(0)
+            val cropW = source.width - insetX * 2
+            val cropH = source.height - insetY * 2
+            val roiSource = if (insetX > 0 && insetY > 0 && cropW >= THUMB_DIM && cropH >= THUMB_DIM) {
+                Bitmap.createBitmap(source, insetX, insetY, cropW, cropH).also { innerCrop = it }
+            } else {
+                source
+            }
+            scaled = Bitmap.createScaledBitmap(roiSource, THUMB_DIM, THUMB_DIM, false)
             scaled.getPixels(pixels, 0, THUMB_DIM, 0, 0, THUMB_DIM, THUMB_DIM)
         } finally {
-            if (scaled != null && scaled !== source && !scaled.isRecycled) {
+            if (scaled != null && scaled !== innerCrop && scaled !== source && !scaled.isRecycled) {
                 scaled.recycle()
+            }
+            if (innerCrop != null && innerCrop !== source && !innerCrop!!.isRecycled) {
+                innerCrop!!.recycle()
             }
         }
 
@@ -81,6 +99,7 @@ class PixelDiffGate(
 
     companion object {
         const val THUMB_DIM = 32
+        private const val ROI_OUTER_INSET_RATIO = 0.02f
         private const val CELL_DIM = THUMB_DIM / 8 // 4x4 pixels per chess square
         private const val CELL_PIXELS = CELL_DIM * CELL_DIM
         private const val DEFAULT_MAX_SQUARE_DIFF_THRESHOLD = 10.0f

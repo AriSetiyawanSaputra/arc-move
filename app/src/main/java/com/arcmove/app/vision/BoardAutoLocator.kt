@@ -7,49 +7,196 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Downscaled grayscale frame buffer (pure Kotlin, zero Android imports).
+ * Downscaled frame buffer (pure Kotlin, zero Android imports).
+ * Optional [rgb] ARGB array enables chroma-aware checkerboard scoring across all Chess.com
+ * web themes (green/cream, brown, blue, gray, Firefox dark mode).
  */
 data class DownscaledLumaFrame(
     val luma: FloatArray,
     val width: Int,
     val height: Int,
     val fullWidth: Int,
-    val fullHeight: Int
+    val fullHeight: Int,
+    val rgb: IntArray? = null
 ) {
     val scaleX: Float get() = fullWidth.toFloat() / width.toFloat()
     val scaleY: Float get() = fullHeight.toFloat() / height.toFloat()
 }
 
 /**
- * Pure Kotlin result of locating the 8x8 chess board vertically on screen.
+ * Pure Kotlin result of locating the 8x8 chess board on screen.
  */
 data class LocatedBoardCandidate(
     val left: Int,
     val top: Int,
     val size: Int,
-    val confidence: Float
+    val confidence: Float,
+    val height: Int = size
 )
 
+sealed class CalibrationGeometryResult {
+    data object Valid : CalibrationGeometryResult()
+    data class Invalid(val reason: String) : CalibrationGeometryResult()
+}
+
 /**
- * Pure Kotlin automatic 8x8 chess board locator designed to recover instantly when the
- * chess app shifts the board vertically between Bot mode and Online match mode
- * (e.g., Chess.com bot speech banner vs online clock header).
+ * Pure Kotlin automatic 8x8 chess board locator hardened for **Chess.com on Firefox Android**:
  *
- * Detection signal:
- * 1. Periodic 7 internal horizontal grid lines spaced at `side / 8`.
- * 2. Alternating Light/Dark checkerboard polarity across all 8 ranks (including strict
- *    verification on both top rank 8 and bottom rank 1 so the detector never locks 1 rank
- *    too high or too low into player/clock bars).
+ * 1. **Theme & Dark-Mode Resilience:** Combines luminance + RGB chroma checkerboard contrast
+ *    (handling green/cream, brown, blue, gray, and Firefox dark mode cleanly).
+ * 2. **Chess.com Coordinate-Label Avoidance:** Samples 3 clean interior-edge anchor points per
+ *    square (top-right, bottom-left, top-mid) instead of only top-left where Chess.com renders
+ *    rank digits `1..8`.
+ * 3. **Symmetric 8x8 Grid + Firefox Toolbar Offset:** Sweeps multiple realistic centered widths
+ *    (`100%..84%` of screen width) across the full vertical span regardless of whether Firefox's
+ *    address bar is at the top or bottom, verifying both 8-row and 8-column checkerboard symmetry.
+ * 4. **Strict Geometry Validation:** Enforces square aspect ratio (`0.92 <= w/h <= 1.08`),
+ *    minimum board width (`>= 55%` of screen width), and full screen-bounds containment.
  */
 object BoardAutoLocator {
 
-    private const val MIN_CONFIDENCE = 0.22f
-    private const val MIN_EDGE_ROW_CONTRAST = 0.06f
+    private const val MIN_CONFIDENCE = 0.15f
+    private const val MIN_EDGE_ROW_CONTRAST = 0.032f
+    const val MIN_ASPECT_RATIO = 0.92f
+    const val MAX_ASPECT_RATIO = 1.08f
+    const val MIN_SCREEN_WIDTH_RATIO = 0.55f
+
+    /**
+     * Validates that a calibrated board rectangle satisfies strict geometric invariants:
+     * - Square aspect ratio: `0.92f <= (width / height) <= 1.08f`
+     * - Proportional width: `width >= screenWidth * 0.55f`
+     * - Fully contained within screen bounds with positive 8x8 dimensions
+     */
+    fun validateBoardGeometry(
+        left: Int,
+        top: Int,
+        width: Int,
+        height: Int,
+        screenWidth: Int,
+        screenHeight: Int
+    ): CalibrationGeometryResult {
+        if (screenWidth <= 0 || screenHeight <= 0) {
+            return CalibrationGeometryResult.Invalid("Dimensi layar tidak valid.")
+        }
+        if (width <= 0 || height <= 0) {
+            return CalibrationGeometryResult.Invalid("Ukuran kotak papan harus positif.")
+        }
+        if (left < 0 || top < 0 || left + width > screenWidth || top + height > screenHeight) {
+            return CalibrationGeometryResult.Invalid("Kotak papan keluar dari batas layar.")
+        }
+
+        val aspectRatio = width.toFloat() / height.toFloat()
+        if (aspectRatio < MIN_ASPECT_RATIO || aspectRatio > MAX_ASPECT_RATIO) {
+            return CalibrationGeometryResult.Invalid(
+                "Rasio aspek papan tidak persegi (${String.format("%.2f", aspectRatio)}; wajib 0.92..1.08)."
+            )
+        }
+
+        val widthRatio = width.toFloat() / screenWidth.toFloat()
+        if (widthRatio < MIN_SCREEN_WIDTH_RATIO) {
+            return CalibrationGeometryResult.Invalid(
+                "Ukuran papan terlalu kecil (${(widthRatio * 100).roundToInt()}% lebar layar; minimal 55%)."
+            )
+        }
+
+        if (width < 64 || height < 64) {
+            return CalibrationGeometryResult.Invalid("Resolusi papan terlalu kecil untuk grid 8×8.")
+        }
+
+        return CalibrationGeometryResult.Valid
+    }
+
+    /**
+     * Full automatic 8x8 board search across Chess.com web layouts in Firefox Android
+     * (works even without any prior manual calibration hint).
+     */
+    fun autoLocateBoard(
+        frame: DownscaledLumaFrame,
+        hintLeftFull: Int = 0,
+        hintSizeFull: Int = 0
+    ): LocatedBoardCandidate? {
+        if (frame.width < 32 || frame.height < 32) return null
+
+        val candidateSpans = LinkedHashSet<Pair<Int, Int>>()
+
+        // 1. If a previous hint exists, test it first.
+        if (hintSizeFull > 0) {
+            val hintLeftDs = (hintLeftFull / frame.scaleX).roundToInt().coerceIn(0, frame.width - 16)
+            val hintSizeDs = (hintSizeFull / frame.scaleX).roundToInt().coerceIn(24, frame.width - hintLeftDs)
+            candidateSpans.add(hintLeftDs to hintSizeDs)
+        }
+
+        // 2. Sweep centered widths in fine 1% steps from 100% down to 80% (plus narrower tablet/
+        //    padded web widths down to 64%) so Chess.com board borders in Firefox align to ±2px.
+        val widthPercents = intArrayOf(
+            100, 99, 98, 97, 96, 95, 94, 93, 92, 91, 90,
+            89, 88, 87, 86, 85, 84, 83, 82, 81, 80,
+            76, 72, 68, 64
+        )
+        for (pct in widthPercents) {
+            val sideDs = ((frame.width * pct) / 100f).roundToInt().coerceIn(24, frame.width)
+            val xStart = ((frame.width - sideDs) / 2).coerceAtLeast(0)
+            candidateSpans.add(xStart to sideDs)
+        }
+
+        var bestCandidate: LocatedBoardCandidate? = null
+        var bestSpanDs: Pair<Int, Int>? = null
+        for ((xStart, boardSideDs) in candidateSpans) {
+            if (boardSideDs > frame.height - 2) continue
+            val candidate = scanForWidth(frame, xStart, boardSideDs) ?: continue
+            val geomCheck = validateBoardGeometry(
+                left = candidate.left,
+                top = candidate.top,
+                width = candidate.size,
+                height = candidate.height,
+                screenWidth = frame.fullWidth,
+                screenHeight = frame.fullHeight
+            )
+            if (geomCheck !is CalibrationGeometryResult.Valid) continue
+
+            if (bestCandidate == null || candidate.confidence > bestCandidate.confidence) {
+                bestCandidate = candidate
+                bestSpanDs = xStart to boardSideDs
+            }
+        }
+
+        // 3. Fine horizontal & size refinement (±2 downscaled pixels) around the winning span to
+        //    snap tightly onto the exact 8x8 border (eliminating asymmetric Firefox padding drift).
+        if (bestCandidate != null && bestSpanDs != null) {
+            val (baseX, baseSide) = bestSpanDs
+            for (dx in -2..2) {
+                for (ds in -2..2) {
+                    if (dx == 0 && ds == 0) continue
+                    val xTry = baseX + dx
+                    val sideTry = baseSide + ds
+                    if (xTry < 0 || sideTry < 24 || xTry + sideTry > frame.width || sideTry > frame.height - 2) {
+                        continue
+                    }
+                    val refined = scanForWidth(frame, xTry, sideTry) ?: continue
+                    val geomCheck = validateBoardGeometry(
+                        left = refined.left,
+                        top = refined.top,
+                        width = refined.size,
+                        height = refined.height,
+                        screenWidth = frame.fullWidth,
+                        screenHeight = frame.fullHeight
+                    )
+                    if (geomCheck is CalibrationGeometryResult.Valid &&
+                        refined.confidence > (bestCandidate?.confidence ?: Float.NEGATIVE_INFINITY)
+                    ) {
+                        bestCandidate = refined
+                    }
+                }
+            }
+        }
+
+        return bestCandidate?.takeIf { it.confidence >= MIN_CONFIDENCE }
+    }
 
     /**
      * Scans vertically across [frame] using the known calibrated board width/left (plus
-     * full-screen width fallback) and returns the highest-scoring 8x8 board location, or null
-     * if no confident checkerboard is present on screen.
+     * full-screen and Firefox-margin width fallbacks) and returns the highest-scoring
+     * geometrically valid 8x8 board location, or null if no confident checkerboard is present.
      */
     fun locateBoardVertically(
         frame: DownscaledLumaFrame,
@@ -57,29 +204,11 @@ object BoardAutoLocator {
         calibratedSizeFull: Int
     ): LocatedBoardCandidate? {
         if (frame.width < 32 || frame.height < 32 || calibratedSizeFull <= 0) return null
-
-        // Candidate widths: primarily the user's calibrated board width; also try full screen width
-        // in case online mode stretches edge-to-edge differently from bot mode.
-        val candidateSpans = mutableListOf<Pair<Int, Int>>()
-        val calLeftDs = (calibratedLeftFull / frame.scaleX).roundToInt().coerceIn(0, frame.width - 16)
-        val calSizeDs = (calibratedSizeFull / frame.scaleX).roundToInt().coerceIn(24, frame.width - calLeftDs)
-        candidateSpans.add(calLeftDs to calSizeDs)
-
-        if (calSizeDs < frame.width - 4) {
-            candidateSpans.add(0 to frame.width)
-        }
-
-        var bestCandidate: LocatedBoardCandidate? = null
-
-        for ((xStart, boardSideDs) in candidateSpans) {
-            if (boardSideDs > frame.height - 2) continue
-            val candidate = scanForWidth(frame, xStart, boardSideDs) ?: continue
-            if (bestCandidate == null || candidate.confidence > bestCandidate.confidence) {
-                bestCandidate = candidate
-            }
-        }
-
-        return bestCandidate?.takeIf { it.confidence >= MIN_CONFIDENCE }
+        return autoLocateBoard(
+            frame = frame,
+            hintLeftFull = calibratedLeftFull,
+            hintSizeFull = calibratedSizeFull
+        )
     }
 
     /**
@@ -212,7 +341,8 @@ object BoardAutoLocator {
             left = fullLeft,
             top = fullTop,
             size = fullSize,
-            confidence = bestScore
+            confidence = bestScore,
+            height = fullSize
         )
     }
 
@@ -242,48 +372,103 @@ object BoardAutoLocator {
         val meanMidEdge = midSum / 8f
         val periodicity = (meanLineEdge - meanMidEdge * 0.65f).coerceAtLeast(0f)
 
-        // B. Alternating Light/Dark checkerboard polarity across all 8 rows (sampling clean
-        // top-left corner inside each square so pieces in the center don't distort background color).
-        val rowAlts = FloatArray(8)
-        var signedSum = 0f
-        val cornerOffsetX = max(1f, sq * 0.14f)
-        val cornerOffsetY = max(1f, sq * 0.14f)
+        // B. Symmetric 8x8 alternating checkerboard polarity across BOTH rows and columns.
+        //    Samples 3 clean interior-edge points per square (top-right, bottom-left, top-mid)
+        //    to avoid Chess.com top-left rank digits (1..8) and center piece silhouettes.
+        val cellLuma = Array(8) { FloatArray(8) }
+        val cellChromaDiff = FloatArray(8)
+        val rgb = frame.rgb
 
         for (r in 0 until 8) {
-            val sy = (y0 + r * sq + cornerOffsetY).roundToInt().coerceIn(0, h - 1)
+            val sqTop = y0 + r * sq
+            var evenR = 0f
+            var evenG = 0f
+            var evenB = 0f
+            var oddR = 0f
+            var oddG = 0f
+            var oddB = 0f
+
+            for (c in 0 until 8) {
+                val sqLeft = xStart + c * sq
+                val p1x = (sqLeft + sq * 0.84f).roundToInt().coerceIn(0, w - 1)
+                val p1y = (sqTop + sq * 0.14f).roundToInt().coerceIn(0, h - 1)
+                val p2x = (sqLeft + sq * 0.14f).roundToInt().coerceIn(0, w - 1)
+                val p2y = (sqTop + sq * 0.84f).roundToInt().coerceIn(0, h - 1)
+                val p3x = (sqLeft + sq * 0.50f).roundToInt().coerceIn(0, w - 1)
+                val p3y = (sqTop + sq * 0.10f).roundToInt().coerceIn(0, h - 1)
+
+                val l1 = frame.luma[p1y * w + p1x]
+                val l2 = frame.luma[p2y * w + p2x]
+                val l3 = frame.luma[p3y * w + p3x]
+                cellLuma[r][c] = median3(l1, l2, l3)
+
+                if (rgb != null && rgb.size == w * h) {
+                    val px = rgb[p1y * w + p1x]
+                    val cr = ((px ushr 16) and 0xFF) / 255f
+                    val cg = ((px ushr 8) and 0xFF) / 255f
+                    val cb = (px and 0xFF) / 255f
+                    if ((r + c) % 2 == 0) {
+                        evenR += cr; evenG += cg; evenB += cb
+                    } else {
+                        oddR += cr; oddG += cg; oddB += cb
+                    }
+                }
+            }
+            if (rgb != null && rgb.size == w * h) {
+                val dr = abs(evenR - oddR) * 0.25f
+                val dg = abs(evenG - oddG) * 0.25f
+                val db = abs(evenB - oddB) * 0.25f
+                cellChromaDiff[r] = (dr + dg + db) / 3f
+            }
+        }
+
+        val rowAlts = FloatArray(8)
+        var signedSum = 0f
+        for (r in 0 until 8) {
             var evenSum = 0f
             var oddSum = 0f
             for (c in 0 until 8) {
-                val sx = (xStart + c * sq + cornerOffsetX).roundToInt().coerceIn(0, w - 1)
-                val lum = frame.luma[sy * w + sx]
-                if ((r + c) % 2 == 0) {
-                    evenSum += lum
-                } else {
-                    oddSum += lum
-                }
+                if ((r + c) % 2 == 0) evenSum += cellLuma[r][c] else oddSum += cellLuma[r][c]
             }
-            val alt = (evenSum - oddSum) * 0.25f // difference of means (4 even - 4 odd)
+            val alt = (evenSum - oddSum) * 0.25f
             rowAlts[r] = alt
             signedSum += alt
         }
 
-        // Determine consistent global checkerboard polarity (+1 if (0,0) is light, -1 if dark).
         val polarity = if (signedSum >= 0f) 1f else -1f
         var consistentRowCount = 0
         var consistentAltSum = 0f
         for (r in 0 until 8) {
-            val aligned = rowAlts[r] * polarity
+            val aligned = max(rowAlts[r] * polarity, cellChromaDiff[r])
             if (aligned > MIN_EDGE_ROW_CONTRAST) {
                 consistentRowCount++
                 consistentAltSum += aligned
             }
         }
 
-        // Require BOTH top rank (r=0) and bottom rank (r=7) to exhibit matching checkerboard
-        // polarity so the locator cannot lock 1 rank too high or too low into player bars.
-        val topAligned = rowAlts[0] * polarity
-        val bottomAligned = rowAlts[7] * polarity
-        if (topAligned < MIN_EDGE_ROW_CONTRAST || bottomAligned < MIN_EDGE_ROW_CONTRAST || consistentRowCount < 7) {
+        // Verify symmetric 8-column polarity too (rejects horizontal banners or non-8x8 grids).
+        var consistentColCount = 0
+        for (c in 0 until 8) {
+            var evenSum = 0f
+            var oddSum = 0f
+            for (r in 0 until 8) {
+                if ((r + c) % 2 == 0) evenSum += cellLuma[r][c] else oddSum += cellLuma[r][c]
+            }
+            val colAligned = (evenSum - oddSum) * 0.25f * polarity
+            if (colAligned > MIN_EDGE_ROW_CONTRAST) {
+                consistentColCount++
+            }
+        }
+
+        // Require BOTH top rank (r=0) and bottom rank (r=7) + symmetric columns so the locator
+        // never locks 1 rank too high or too low into Firefox address bars or Chess.com clock bars.
+        val topAligned = max(rowAlts[0] * polarity, cellChromaDiff[0])
+        val bottomAligned = max(rowAlts[7] * polarity, cellChromaDiff[7])
+        if (topAligned < MIN_EDGE_ROW_CONTRAST ||
+            bottomAligned < MIN_EDGE_ROW_CONTRAST ||
+            consistentRowCount < 7 ||
+            consistentColCount < 6
+        ) {
             return 0f
         }
 
@@ -291,5 +476,8 @@ object BoardAutoLocator {
         val edgeAnchorBonus = min(topAligned, bottomAligned) * 1.4f
         return periodicity * 1.2f + meanAlt * 1.6f + edgeAnchorBonus
     }
-}
 
+    private fun median3(a: Float, b: Float, c: Float): Float {
+        return max(min(a, b), min(max(a, b), c))
+    }
+}

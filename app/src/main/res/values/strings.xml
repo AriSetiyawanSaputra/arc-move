@@ -1,50 +1,73 @@
 <resources>
     <string name="app_name">ArcMove</string>
-    <string name="app_subtitle">Visual Chess Analysis Overlay Assistant</string>
+    <string name="app_subtitle">Visual Chess Analysis Overlay — Chess.com Firefox</string>
+
+    <!-- Commercial License Activation & Status (Sub-Fase 2B) -->
+    <string name="license_activation_title">Aktivasi Lisensi ArcMove</string>
+    <string name="license_activation_subtitle">Masukkan License Key Anda untuk membuka analisis papan lokal dan overlay.</string>
+    <string name="license_key_label">Kode Lisensi</string>
+    <string name="license_key_hint">ARCM-XXXX-XXXX-XXXX</string>
+    <string name="license_device_bind_note">Lisensi terikat otomatis pada 1 perangkat dan mendukung mode offline hingga 48 jam.</string>
+    <string name="btn_paste_key">Tempel</string>
+    <string name="btn_activate_license">Aktifkan Lisensi</string>
+    <string name="license_error_invalid_format">Format kode lisensi tidak valid. Contoh: ARCM-XXXX-XXXX-XXXX.</string>
+    <string name="license_error_generic">Aktivasi gagal. Periksa kode lisensi dan koneksi internet Anda.</string>
+
+    <string name="section_license_status">Status Lisensi</string>
+    <string name="license_badge_online">Aktif</string>
+    <string name="license_badge_offline">Mode Offline</string>
+    <string name="license_badge_checking">Memverifikasi…</string>
+    <string name="btn_switch_license">Keluar / Ganti Key</string>
+    <string name="dialog_logout_title">Keluar dari Lisensi?</string>
+    <string name="dialog_logout_message">Sesi lisensi di perangkat ini akan dihapus dan overlay dihentikan. Anda dapat masuk kembali menggunakan License Key yang valid.</string>
+    <string name="btn_confirm_logout">Keluar</string>
+    <string name="btn_cancel_dialog">Batal</string>
+
+    <string name="dialog_maintenance_title">Pemeliharaan Sistem</string>
+    <string name="dialog_force_update_title">Pembaruan Wajib Tersedia</string>
+    <string name="btn_update_now">Perbarui Sekarang</string>
+    <string name="btn_retry">Coba Lagi</string>
+    <string name="btn_exit_app">Tutup Aplikasi</string>
+    <string name="announcement_dismiss_desc">Tutup pengumuman</string>
+    <string name="toast_license_required">Lisensi aktif diperlukan untuk menjalankan overlay ArcMove.</string>
 
     <!-- Permission Dashboard -->
     <string name="section_permissions">Izin Sistem Android</string>
     <string name="perm_overlay_title">Display Over Other Apps</string>
-    <string name="perm_overlay_desc">Wajib agar gelembung &amp; panah tampil di atas aplikasi catur.</string>
+    <string name="perm_overlay_desc">Wajib agar gelembung &amp; panah tampil di atas browser Firefox.</string>
     <string name="perm_notification_title">Notifikasi Layanan</string>
-    <string name="perm_notification_desc">Diperlukan Android 13+ untuk status Foreground Service.</string>
-    <string name="perm_accessibility_title">Accessibility Service (Mode 3)</string>
-    <string name="perm_accessibility_desc">Opsional; hanya diperlukan untuk eksekusi gestur Auto-Move.</string>
-    <string name="btn_battery_optimization">Nonaktifkan Optimasi Baterai (Opsional)</string>
+    <string name="perm_notification_desc">Diperlukan Android 13+ untuk menjaga Foreground Service stabil.</string>
+    <string name="btn_battery_optimization">Nonaktifkan Optimasi Baterai (Disarankan)</string>
     <string name="status_granted">Aktif</string>
     <string name="status_missing">Belum Diizinkan</string>
-    <string name="status_saved">Tersimpan</string>
-    <string name="status_not_set">Belum diatur</string>
     <string name="btn_grant_permission">Izinkan</string>
     <string name="btn_open_settings">Pengaturan</string>
 
-    <!-- Accessibility Service Metadata -->
-    <string name="accessibility_service_label">ArcMove Auto-Move</string>
-    <string name="accessibility_service_description">Menjalankan gestur langkah catur otomatis untuk Mode 3 ArcMove dengan Package Guard dan Kill Switch 1-ketuk. Tidak membaca teks atau kata sandi layar.</string>
+    <!-- Mode Selection & Guide (Sub-Fase 2A) -->
+    <string name="section_mode_guide">Pilihan &amp; Panduan Mode</string>
+    <string name="btn_mode_guide_info_desc">Buka panduan &amp; peringatan penggunaan mode</string>
+    <string name="badge_auto_detect">Auto</string>
+    <string name="badge_recommended">Disarankan</string>
+    <string name="mode_1_title">Mode 1: Auto-Detect</string>
+    <string name="mode_1_desc">Deteksi giliran otomatis &amp; Sticky Arrows. Jangan scroll Firefox saat bermain.</string>
+    <string name="mode_2_title">Mode 2: Manual Scan</string>
+    <string name="mode_2_desc">1-ketuk pindai papan aktual (Force Reset). Hemat baterai &amp; akurat di game cepat.</string>
 
-    <!-- Advanced Settings (Fase 3) -->
+    <!-- Usage Guide Dialog Content -->
+    <string name="guide_dialog_title">Panduan &amp; Peringatan Penggunaan</string>
+    <string name="guide_mode1_heading">Mode 1 (Auto-Detect)</string>
+    <string name="guide_mode1_body">• Memindai grid 8×8 papan secara otomatis saat giliran Anda.\n• Panah bersifat Sticky (tetap tampil sampai langkah benar-benar stabil ≥ 2 frame).\n• PERINGATAN: Jangan men-scroll halaman Firefox selama pertandingan berlangsung agar koordinat papan tidak bergeser. Tunggu animasi bidak selesai sebelum melangkah.</string>
+    <string name="guide_mode2_heading">Mode 2 (Manual Scan — Disarankan)</string>
+    <string name="guide_mode2_body">• Ketuk gelembung (atau tombol Pindai Sekarang) untuk langsung memindai papan aktual detik itu juga.\n• Setiap ketukan otomatis melakukan Force Reset: panah lama langsung dihapus dan papan dihitung ulang, termasuk jika Anda melangkah di luar saran panah.\n• Lebih hemat baterai dan paling responsif untuk Bullet/Blitz.</string>
+    <string name="guide_firefox_heading">Tips Optimal Chess.com di Firefox</string>
+    <string name="guide_firefox_body">• Gunakan orientasi layar Potret.\n• Pastikan seluruh papan 8×8 terlihat utuh tanpa tertutup banner, popup, atau keyboard.\n• Jika halaman sempat ter-scroll, tekan \"Kalibrasi Ulang (Auto)\" di menu gelembung.\n• Pertimbangkan mematikan animasi bidak berat di Pengaturan Chess.com untuk respons tercepat.</string>
+    <string name="btn_guide_understand">Mengerti</string>
+
+    <!-- Advanced Settings -->
     <string name="section_advanced_settings">Pengaturan Lanjutan</string>
-    <string name="label_gemini_api_key">Gemini API Key (Opsional)</string>
-    <string name="hint_gemini_api_key">Masukkan Gemini API Key…</string>
-    <string name="btn_save_api_key">Simpan Key</string>
-    <string name="btn_clear_api_key">Hapus</string>
     <string name="label_clock_threshold">Ambang Batas Jam Mode 2 (detik)</string>
-    <string name="label_automove_delay">Rentang Jeda Mode 3 (ms)</string>
-    <string name="hint_min_ms">Min (ms)</string>
-    <string name="hint_max_ms">Max (ms)</string>
-    <string name="label_gesture_style">Gaya Gestur Mode 3</string>
-    <string name="style_tap_to_tap">Tap-to-Tap</string>
-    <string name="style_smooth_drag">Smooth Drag</string>
     <string name="btn_save_settings">Simpan Pengaturan</string>
-    <string name="toast_api_key_saved">Gemini API Key disimpan terenkripsi lokal.</string>
-    <string name="toast_api_key_cleared">Gemini API Key dihapus.</string>
-    <string name="toast_api_key_missing">Atur Gemini API Key di dashboard ArcMove terlebih dahulu.</string>
-    <string name="toast_settings_saved">Pengaturan lanjutan tersimpan.</string>
-    <string name="toast_accessibility_required">Aktifkan Accessibility Service ArcMove di Pengaturan untuk Mode 3.</string>
-    <string name="toast_promotion_auto_pause">Promosi terdeteksi — pilih bidak secara manual.</string>
-    <string name="toast_package_guard_stopped">Mode 3 dimatikan otomatis: keluar dari aplikasi catur.</string>
-    <string name="tactical_loading">Meminta penjelasan taktis Gemini…</string>
-    <string name="tactical_header">Pelatih Taktis Gemini</string>
+    <string name="toast_settings_saved">Pengaturan tersimpan.</string>
 
     <!-- Service Controls -->
     <string name="section_overlay_control">Kontrol Overlay ArcMove</string>
@@ -56,7 +79,9 @@
 
     <!-- Stockfish Test Console -->
     <string name="section_engine_console">Konsol Uji Stockfish (ARM64)</string>
-    <string name="console_subtitle">Uji mesin lokal Stockfish UCI dengan MultiPV=3 dan konversi Win%.</string>
+    <string name="console_toggle_show">Tampilkan ▾</string>
+    <string name="console_toggle_hide">Sembunyikan ▴</string>
+    <string name="console_subtitle">Uji mesin lokal Stockfish UCI dengan MultiPV=3, FEN Validator, dan Watchdog 3.5 detik.</string>
     <string name="hint_fen_input">Masukkan notasi FEN papan catur…</string>
     <string name="btn_analyze_multipv">Analisis (MultiPV=3)</string>
     <string name="btn_reset_fen">Reset FEN</string>
@@ -76,48 +101,37 @@
     <string name="speed_blitz">Blitz</string>
     <string name="speed_rapid">Rapid</string>
     <string name="popup_label_mode">Mode Bantuan</string>
-    <string name="mode_1_title">Mode 1: Panah Setiap Giliran</string>
-    <string name="mode_1_desc">Otomatis menampilkan 3 panah tiap giliran</string>
-    <string name="mode_2_title">Mode 2: On-Demand / Waktu</string>
-    <string name="mode_2_desc">Ketuk bubble = pindai (tahan = menu) / jam ≤ 30d</string>
-    <string name="mode_3_title">Mode 3: Auto Jalan Sendiri</string>
-    <string name="mode_3_desc">Eksekusi langkah otomatis (ketuk bubble = stop)</string>
-    <string name="btn_calibrate_board">Kalibrasi Papan &amp; Jam</string>
+    <string name="btn_recalibrate_auto">Kalibrasi Ulang (Auto)</string>
     <string name="btn_learn_starting_board">Pelajari Papan Awal</string>
     <string name="btn_learn_starting_board_done">Pelajari Papan Awal ✓</string>
     <string name="btn_scan_now">Pindai Sekarang</string>
     <string name="btn_test_default_arrows">Uji Panah Default</string>
-    <string name="btn_explain_tactic">Jelaskan Taktik (Gemini AI)</string>
+    <string name="btn_popup_mode_guide">Panduan &amp; Tips Firefox (?)</string>
     <string name="btn_close_arcmove">Tutup ArcMove</string>
 
-    <!-- Placeholders & Notifications -->
-    <string name="toast_calibration_phase2">Kalibrasi Papan &amp; Jam akan diaktifkan di Fase 2A.</string>
-    <string name="toast_calibration_saved">Kalibrasi papan tersimpan.</string>
-    <string name="toast_calibrate_first">Kalibrasi papan terlebih dahulu.</string>
-    <string name="toast_calibration_required">Kalibrasi papan terlebih dahulu melalui menu gelembung.</string>
+    <!-- Status & Toast Messages -->
+    <string name="status_ready">Siap</string>
+    <string name="toast_calibrate_first">Jalankan \"Kalibrasi Ulang (Auto)\" saat papan Chess.com terlihat penuh di Firefox.</string>
+    <string name="toast_autocalibrate_success">Auto-kalibrasi berhasil (%1$dpx). Tekan Pelajari Papan Awal di posisi start.</string>
+    <string name="toast_autocalibrate_and_learned">Auto-kalibrasi &amp; 12 template bidak papan awal berhasil dipelajari!</string>
+    <string name="toast_autocalibrate_failed">Papan tidak terdeteksi. Pastikan papan Chess.com terlihat penuh di Firefox dan tidak terpotong.</string>
+    <string name="toast_flag_secure_blocked">Layar game diblokir FLAG_SECURE (hitam). Buka Chess.com melalui browser Firefox Android.</string>
+    <string name="toast_projection_stopped">Izin rekam layar terputus oleh sistem. Ketuk gelembung untuk memulai ulang.</string>
     <string name="toast_demo_arrows_sent">3 panah rekomendasi (termasuk langkah kuda) dikirim ke overlay.</string>
     <string name="toast_capture_permission_denied">Izin Screen Capture dibatalkan.</string>
     <string name="toast_capture_not_running">Layanan tangkap layar belum aktif.</string>
-    <string name="toast_learn_board_needed">Tekan \"Pelajari Papan Awal\" saat papan di posisi awal permainan.</string>
-    <string name="toast_learn_board_success">Template 12 bidak berhasil dipelajari dari papan awal!</string>
-    <string name="toast_learn_board_failed">Gagal mempelajari papan awal. Pastikan papan catur terlihat jelas.</string>
-    <string name="toast_scan_invalid_board">Papan tidak terbaca valid (pastikan 2 Raja terlihat &amp; kalibrasi pas).</string>
+    <string name="toast_learn_board_needed">Tekan \"Pelajari Papan Awal\" saat papan berada di posisi awal permainan.</string>
+    <string name="toast_learn_board_failed">Gagal mempelajari papan awal. Pastikan papan Chess.com terlihat penuh di Firefox.</string>
+    <string name="toast_scan_invalid_board">Papan tidak terbaca — ketuk ulang saat papan stabil.</string>
     <string name="toast_scan_no_moves">Stockfish tidak menemukan langkah legal pada posisi ini.</string>
-    <string name="toast_gemini_phase3">Pelatih Taktis Gemini AI akan diaktifkan di Fase 3.</string>
-    <string name="toast_automove_killswitch">Kill Switch: Mode 3 Auto-Move dihentikan instan.</string>
 
     <!-- Screen Capture Foreground Service Notification -->
     <string name="notif_capture_channel_name">ArcMove Screen Capture</string>
     <string name="notif_capture_channel_desc">Membaca papan catur dan jam secara lokal di memori.</string>
     <string name="notif_capture_title">ArcMove Vision Aktif</string>
-    <string name="notif_capture_text">Memindai papan catur secara lokal (offline).</string>
+    <string name="notif_capture_text">Memindai papan Chess.com secara lokal (offline).</string>
 
-    <!-- Calibration Overlay (Fase 2A) -->
-    <string name="calibration_title">Kalibrasi Papan 8×8</string>
-    <string name="calibration_hint">Geser kotak atau tarik sudut agar pas dengan papan catur.</string>
-    <string name="btn_toggle_clock_roi">ROI Jam</string>
-    <string name="btn_save_calibration">Simpan Kalibrasi</string>
-    <string name="btn_cancel">Batal</string>
+    <!-- Floating Overlay Notification -->
     <string name="btn_test_arrows_overlay">Tampilkan Panah di Overlay</string>
     <string name="notif_channel_name">ArcMove Floating Overlay</string>
     <string name="notif_channel_desc">Menjaga gelembung kontrol ArcMove tetap aktif di layar.</string>

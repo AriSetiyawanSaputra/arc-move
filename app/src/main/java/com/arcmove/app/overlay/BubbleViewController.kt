@@ -7,7 +7,6 @@ import android.content.res.Resources
 import android.graphics.PixelFormat
 import android.os.Build
 import android.os.SystemClock
-import android.text.method.ScrollingMovementMethod
 import android.util.Log
 import android.view.ContextThemeWrapper
 import android.view.Gravity
@@ -22,14 +21,16 @@ import com.arcmove.app.R
 import com.arcmove.app.databinding.OverlayFloatingBubbleBinding
 import com.arcmove.app.databinding.OverlayPopupMenuBinding
 import com.arcmove.app.model.AnalysisSpeedPreset
+import com.arcmove.app.model.ArcMoveStateHolder
 import com.arcmove.app.model.ArcMoveUiState
 import com.arcmove.app.model.AssistMode
+import com.arcmove.app.model.OverlayStatus
 import com.arcmove.app.model.PlayerSide
 import kotlin.math.hypot
 
 /**
- * Manages the floating 56dp ArcMove bubble and the adaptive 260dp quick-menu card
- * attached via WindowManager using TYPE_APPLICATION_OVERLAY.
+ * Manages the floating 56dp ArcMove bubble + concise status pill and the adaptive 260dp
+ * quick-menu card (Mode 1 Auto-Detect & Mode 2 Manual Scan) via TYPE_APPLICATION_OVERLAY.
  */
 class BubbleViewController(
     context: Context,
@@ -41,13 +42,12 @@ class BubbleViewController(
         fun onSelectPlayerSide(side: PlayerSide)
         fun onSelectSpeedPreset(preset: AnalysisSpeedPreset)
         fun onSelectAssistMode(mode: AssistMode)
-        fun onCalibrateClicked()
+        fun onRecalibrateAutoClicked()
         fun onLearnStartingBoardClicked()
         fun onScanNowClicked()
-        fun onTestDefaultArrowsClicked()
-        fun onExplainTacticClicked()
+        fun onModeGuideClicked()
+        fun onRestartProjectionClicked()
         fun onCloseArcMoveClicked()
-        fun onAutoMoveKillSwitch()
     }
 
     private data class ScreenBounds(
@@ -107,7 +107,6 @@ class BubbleViewController(
 
         setupBubbleTouchListener()
         setupPopupListeners()
-        popupBinding.tvTacticalExplanation.movementMethod = ScrollingMovementMethod()
     }
 
     fun attach(): Boolean {
@@ -137,16 +136,31 @@ class BubbleViewController(
     fun renderState(state: ArcMoveUiState) {
         currentState = state
         updateBubbleAppearance(state)
+        updateStatusPill(state)
         updatePopupControls(state)
     }
 
     private fun updateBubbleAppearance(state: ArcMoveUiState) {
-        val bgRes = when {
-            !state.isAnalysisEnabled -> R.drawable.bg_bubble_inactive
-            state.activeMode == AssistMode.AUTO_MOVE -> R.drawable.bg_bubble_automove
-            else -> R.drawable.bg_bubble_active
+        val bgRes = if (state.isAnalysisEnabled) {
+            R.drawable.bg_bubble_active
+        } else {
+            R.drawable.bg_bubble_inactive
         }
         bubbleBinding.bubbleContainer.setBackgroundResource(bgRes)
+    }
+
+    private fun updateStatusPill(state: ArcMoveUiState) {
+        val label = state.overlayStatusMessage?.takeIf { it.isNotBlank() }
+            ?: state.overlayStatus.defaultLabel
+        bubbleBinding.tvBubbleStatusPill.text = label
+
+        val colorRes = when (state.overlayStatus) {
+            OverlayStatus.READY -> if (state.isAnalysisEnabled) R.color.arc_emerald else R.color.arc_text_secondary
+            OverlayStatus.CALIBRATING, OverlayStatus.SCANNING, OverlayStatus.ANALYZING -> R.color.arc_cyan
+            OverlayStatus.BOARD_UNREADABLE -> R.color.arc_amber
+            OverlayStatus.PROJECTION_STOPPED -> R.color.arc_coral
+        }
+        bubbleBinding.tvBubbleStatusPill.setTextColor(ContextCompat.getColor(themedContext, colorRes))
     }
 
     private fun updatePopupControls(state: ArcMoveUiState) {
@@ -156,28 +170,20 @@ class BubbleViewController(
                 popupBinding.switchAnalysis.isChecked = state.isAnalysisEnabled
             }
 
-            // Player side segments
             val isWhite = state.playerSide == PlayerSide.WHITE
             popupBinding.btnSideWhite.setBackgroundResource(
                 if (isWhite) R.drawable.bg_segment_selected else R.drawable.bg_segment_unselected
             )
             popupBinding.btnSideWhite.setTextColor(
-                ContextCompat.getColor(
-                    themedContext,
-                    if (isWhite) R.color.arc_bg_dark else R.color.arc_text_primary
-                )
+                ContextCompat.getColor(themedContext, if (isWhite) R.color.arc_bg_dark else R.color.arc_text_primary)
             )
             popupBinding.btnSideBlack.setBackgroundResource(
                 if (!isWhite) R.drawable.bg_segment_selected else R.drawable.bg_segment_unselected
             )
             popupBinding.btnSideBlack.setTextColor(
-                ContextCompat.getColor(
-                    themedContext,
-                    if (!isWhite) R.color.arc_bg_dark else R.color.arc_text_primary
-                )
+                ContextCompat.getColor(themedContext, if (!isWhite) R.color.arc_bg_dark else R.color.arc_text_primary)
             )
 
-            // Analysis speed preset segments
             val isBullet = state.speedPreset == AnalysisSpeedPreset.BULLET
             val isBlitz = state.speedPreset == AnalysisSpeedPreset.BLITZ
             val isRapid = state.speedPreset == AnalysisSpeedPreset.RAPID
@@ -200,14 +206,11 @@ class BubbleViewController(
                 ContextCompat.getColor(themedContext, if (isRapid) R.color.arc_bg_dark else R.color.arc_text_primary)
             )
 
-            // 3 Mode Radio Cards
             val isMode1 = state.activeMode == AssistMode.EVERY_TURN
             val isMode2 = state.activeMode == AssistMode.ON_DEMAND_CLOCK
-            val isMode3 = state.activeMode == AssistMode.AUTO_MOVE
 
             popupBinding.rbMode1.isChecked = isMode1
             popupBinding.rbMode2.isChecked = isMode2
-            popupBinding.rbMode3.isChecked = isMode3
 
             popupBinding.cardMode1.setBackgroundResource(
                 if (isMode1) R.drawable.bg_mode_radio_selected else R.drawable.bg_mode_radio_unselected
@@ -215,14 +218,9 @@ class BubbleViewController(
             popupBinding.cardMode2.setBackgroundResource(
                 if (isMode2) R.drawable.bg_mode_radio_selected else R.drawable.bg_mode_radio_unselected
             )
-            popupBinding.cardMode3.setBackgroundResource(
-                if (isMode3) R.drawable.bg_mode_radio_automove_selected else R.drawable.bg_mode_radio_unselected
-            )
 
-            // Mode 2 dedicated "Pindai Sekarang" quick action button
             popupBinding.btnScanNow.visibility = if (isMode2) View.VISIBLE else View.GONE
 
-            // Indicate whether piece template calibration is ready
             popupBinding.btnLearnStartingBoard.text = themedContext.getString(
                 if (state.isTemplateCalibrated) {
                     R.string.btn_learn_starting_board_done
@@ -230,22 +228,6 @@ class BubbleViewController(
                     R.string.btn_learn_starting_board
                 }
             )
-
-            // Gemini Tactical Coach button & inline explanation box
-            val hasAnalysis = state.latestResult != null && state.latestResult.candidates.isNotEmpty()
-            popupBinding.btnExplainTactic.isEnabled = hasAnalysis && !state.isExplanationLoading
-            popupBinding.btnExplainTactic.alpha = if (hasAnalysis && !state.isExplanationLoading) 1.0f else 0.45f
-
-            val explanation = state.tacticalExplanation
-            val showCoachBox = state.isExplanationLoading || !explanation.isNullOrBlank()
-            popupBinding.llTacticalCoachContainer.visibility = if (showCoachBox) View.VISIBLE else View.GONE
-            popupBinding.llTacticalLoading.visibility = if (state.isExplanationLoading) View.VISIBLE else View.GONE
-            popupBinding.tvTacticalExplanation.visibility =
-                if (!state.isExplanationLoading && !explanation.isNullOrBlank()) View.VISIBLE else View.GONE
-            if (!explanation.isNullOrBlank()) {
-                popupBinding.tvTacticalExplanation.text = explanation
-                popupBinding.tvTacticalExplanation.scrollTo(0, 0)
-            }
         } finally {
             isUpdatingPopupUi = false
         }
@@ -260,7 +242,7 @@ class BubbleViewController(
         var downTimeMs = 0L
         var isDragging = false
 
-        bubbleBinding.bubbleContainer.setOnTouchListener { view, event ->
+        val touchListener = View.OnTouchListener { view, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     snapAnimator?.cancel()
@@ -285,8 +267,8 @@ class BubbleViewController(
 
                     if (isDragging) {
                         val bounds = getScreenBounds()
-                        val bubbleWidth = view.width.takeIf { it > 0 } ?: bubbleSizePx
-                        val bubbleHeight = view.height.takeIf { it > 0 } ?: bubbleSizePx
+                        val bubbleWidth = bubbleBinding.root.width.takeIf { it > 0 } ?: bubbleSizePx
+                        val bubbleHeight = bubbleBinding.root.height.takeIf { it > 0 } ?: bubbleSizePx
 
                         val minX = 0
                         val maxX = (bounds.width - bubbleWidth).coerceAtLeast(0)
@@ -310,7 +292,6 @@ class BubbleViewController(
                         view.performClick()
                         handleBubbleTap()
                     } else if (!isDragging && distance < TAP_MAX_DISTANCE_PX && elapsedMs >= TAP_MAX_DURATION_MS) {
-                        // Long press without drag opens the quick menu (especially handy in Mode 2).
                         view.performClick()
                         togglePopup()
                     } else {
@@ -327,29 +308,31 @@ class BubbleViewController(
                 else -> false
             }
         }
+
+        bubbleBinding.bubbleContainer.setOnTouchListener(touchListener)
+        bubbleBinding.tvBubbleStatusPill.setOnTouchListener(touchListener)
     }
 
     private fun handleBubbleTap() {
-        // Mode 3 instant Kill Switch: touching the bubble stops Auto-Move immediately.
-        if (currentState.isAnalysisEnabled && currentState.activeMode == AssistMode.AUTO_MOVE) {
-            hidePopup()
-            callbacks.onAutoMoveKillSwitch()
-            return
-        }
-
-        // Prevent immediate re-open if tapping the bubble just dismissed the popup via ACTION_OUTSIDE.
         val sinceOutsideClose = SystemClock.elapsedRealtime() - lastPopupOutsideCloseMs
         if (sinceOutsideClose < OUTSIDE_DISMISS_DEBOUNCE_MS) {
             return
         }
 
-        // Mode 2 On-Demand quick trigger (PRD.md FR-02): when Mode 2 is active and screen is clean,
-        // a single short tap runs a one-shot scan; long-press opens the popup menu.
-        val isMode2CleanScreen = currentState.isAnalysisEnabled &&
-            currentState.activeMode == AssistMode.ON_DEMAND_CLOCK &&
-            currentState.latestResult == null &&
+        // 1-tap recovery if MediaProjection was revoked by Android mid-game.
+        if (currentState.overlayStatus == OverlayStatus.PROJECTION_STOPPED &&
             !popupBinding.root.isAttachedToWindow
-        if (isMode2CleanScreen) {
+        ) {
+            callbacks.onRestartProjectionClicked()
+            return
+        }
+
+        // Mode 2 (Manual Scan) 1-tap Force Reset trigger when popup is closed:
+        // always scans fresh immediately (long-press opens the popup menu).
+        val isMode2QuickScan = currentState.isAnalysisEnabled &&
+            currentState.activeMode == AssistMode.ON_DEMAND_CLOCK &&
+            !popupBinding.root.isAttachedToWindow
+        if (isMode2QuickScan) {
             callbacks.onScanNowClicked()
             return
         }
@@ -410,9 +393,7 @@ class BubbleViewController(
             }
         }
 
-        popupBinding.btnClosePopup.setOnClickListener {
-            hidePopup()
-        }
+        popupBinding.btnClosePopup.setOnClickListener { hidePopup() }
 
         popupBinding.switchAnalysis.setOnCheckedChangeListener { _, isChecked ->
             if (!isUpdatingPopupUi) {
@@ -420,46 +401,22 @@ class BubbleViewController(
             }
         }
 
-        popupBinding.btnSideWhite.setOnClickListener {
-            callbacks.onSelectPlayerSide(PlayerSide.WHITE)
-        }
-
-        popupBinding.btnSideBlack.setOnClickListener {
-            callbacks.onSelectPlayerSide(PlayerSide.BLACK)
-        }
-
-        popupBinding.btnSpeedBullet.setOnClickListener {
-            callbacks.onSelectSpeedPreset(AnalysisSpeedPreset.BULLET)
-        }
-
-        popupBinding.btnSpeedBlitz.setOnClickListener {
-            callbacks.onSelectSpeedPreset(AnalysisSpeedPreset.BLITZ)
-        }
-
-        popupBinding.btnSpeedRapid.setOnClickListener {
-            callbacks.onSelectSpeedPreset(AnalysisSpeedPreset.RAPID)
-        }
-
-        popupBinding.cardMode1.setOnClickListener {
-            callbacks.onSelectAssistMode(AssistMode.EVERY_TURN)
-        }
-
-        popupBinding.cardMode2.setOnClickListener {
-            callbacks.onSelectAssistMode(AssistMode.ON_DEMAND_CLOCK)
-        }
-
-        popupBinding.cardMode3.setOnClickListener {
-            callbacks.onSelectAssistMode(AssistMode.AUTO_MOVE)
-        }
+        popupBinding.btnSideWhite.setOnClickListener { callbacks.onSelectPlayerSide(PlayerSide.WHITE) }
+        popupBinding.btnSideBlack.setOnClickListener { callbacks.onSelectPlayerSide(PlayerSide.BLACK) }
+        popupBinding.btnSpeedBullet.setOnClickListener { callbacks.onSelectSpeedPreset(AnalysisSpeedPreset.BULLET) }
+        popupBinding.btnSpeedBlitz.setOnClickListener { callbacks.onSelectSpeedPreset(AnalysisSpeedPreset.BLITZ) }
+        popupBinding.btnSpeedRapid.setOnClickListener { callbacks.onSelectSpeedPreset(AnalysisSpeedPreset.RAPID) }
+        popupBinding.cardMode1.setOnClickListener { callbacks.onSelectAssistMode(AssistMode.EVERY_TURN) }
+        popupBinding.cardMode2.setOnClickListener { callbacks.onSelectAssistMode(AssistMode.ON_DEMAND_CLOCK) }
 
         popupBinding.btnScanNow.setOnClickListener {
             hidePopup()
             callbacks.onScanNowClicked()
         }
 
-        popupBinding.btnCalibrate.setOnClickListener {
+        popupBinding.btnRecalibrateAuto.setOnClickListener {
             hidePopup()
-            callbacks.onCalibrateClicked()
+            callbacks.onRecalibrateAutoClicked()
         }
 
         popupBinding.btnLearnStartingBoard.setOnClickListener {
@@ -467,13 +424,9 @@ class BubbleViewController(
             callbacks.onLearnStartingBoardClicked()
         }
 
-        popupBinding.btnTestDefaultArrows.setOnClickListener {
+        popupBinding.btnPopupModeGuide.setOnClickListener {
             hidePopup()
-            callbacks.onTestDefaultArrowsClicked()
-        }
-
-        popupBinding.btnExplainTactic.setOnClickListener {
-            callbacks.onExplainTacticClicked()
+            callbacks.onModeGuideClicked()
         }
 
         popupBinding.btnCloseArcMove.setOnClickListener {
@@ -488,7 +441,6 @@ class BubbleViewController(
 
         updatePopupControls(currentState)
 
-        // Measure popup to compute non-clipped vertical and horizontal coordinates.
         val widthSpec = View.MeasureSpec.makeMeasureSpec(popupWidthPx, View.MeasureSpec.EXACTLY)
         val heightSpec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
         popupView.measure(widthSpec, heightSpec)
@@ -511,11 +463,15 @@ class BubbleViewController(
         val maxY = (bounds.height - bounds.bottomInset - popupHeight - edgeMarginPx).coerceAtLeast(minY)
         popupParams.y = bubbleParams.y.coerceIn(minY, maxY)
 
-        safeAddView(popupView, popupParams)
+        ArcMoveStateHolder.setPopupMenuOpen(true)
+        if (!safeAddView(popupView, popupParams)) {
+            ArcMoveStateHolder.setPopupMenuOpen(false)
+        }
     }
 
     fun hidePopup() {
         safeRemoveView(popupBinding.root)
+        ArcMoveStateHolder.setPopupMenuOpen(false)
     }
 
     private fun safeAddView(view: View, params: WindowManager.LayoutParams): Boolean {
