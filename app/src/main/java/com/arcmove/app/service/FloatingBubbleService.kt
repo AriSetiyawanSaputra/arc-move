@@ -9,6 +9,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.os.Build
 import android.os.IBinder
 import android.provider.Settings
@@ -56,6 +58,7 @@ class FloatingBubbleService : Service() {
     private var isArrowOverlayAdded: Boolean = false
     private var bubbleController: BubbleViewController? = null
     private var notificationManager: NotificationManager? = null
+    private var notificationLargeIcon: Bitmap? = null
     private var lastNotificationContentText: String? = null
 
     override fun onCreate() {
@@ -253,6 +256,8 @@ class FloatingBubbleService : Service() {
         detachArrowOverlay()
         bubbleController?.detach()
         bubbleController = null
+        notificationLargeIcon?.let { if (!it.isRecycled) it.recycle() }
+        notificationLargeIcon = null
         ArcMoveStateHolder.setServiceRunning(false)
         super.onDestroy()
     }
@@ -403,8 +408,16 @@ class FloatingBubbleService : Service() {
         val contentText = buildNotificationContentText(state)
         lastNotificationContentText = contentText
 
+        val largeIcon = notificationLargeIcon ?: BitmapFactory.decodeResource(
+            resources,
+            R.drawable.ic_arcmove_logo,
+            BitmapFactory.Options().apply { inSampleSize = 4 }
+        )?.also { notificationLargeIcon = it }
+
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_arcmove_logo)
+            .setSmallIcon(R.drawable.ic_arcmove_notif)
+            .setLargeIcon(largeIcon)
+            .setColor(ContextCompat.getColor(this, R.color.arc_blue_primary))
             .setContentTitle(getString(R.string.notif_title))
             .setContentText(contentText)
             .setPriority(NotificationCompat.PRIORITY_LOW)

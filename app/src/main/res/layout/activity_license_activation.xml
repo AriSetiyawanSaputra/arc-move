@@ -17,25 +17,23 @@
         android:paddingHorizontal="20dp"
         android:paddingVertical="32dp">
 
-        <!-- Brand Mark -->
+        <!-- Brand Mark: 56dp Knight Logo with rounded clip & #38BDF8 1.5dp border -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:gravity="center_horizontal"
             android:orientation="vertical">
 
-            <FrameLayout
-                android:layout_width="64dp"
-                android:layout_height="64dp"
-                android:background="@drawable/bg_announcement_banner"
-                android:padding="14dp">
-
-                <ImageView
-                    android:layout_width="match_parent"
-                    android:layout_height="match_parent"
-                    android:contentDescription="@null"
-                    android:src="@drawable/ic_arcmove_logo" />
-            </FrameLayout>
+            <com.google.android.material.imageview.ShapeableImageView
+                android:layout_width="56dp"
+                android:layout_height="56dp"
+                android:contentDescription="@string/app_name"
+                android:padding="1.5dp"
+                android:scaleType="centerCrop"
+                android:src="@drawable/ic_arcmove_logo"
+                app:shapeAppearanceOverlay="@style/ShapeAppearance.ArcMove.Rounded14"
+                app:strokeColor="@color/arc_blue_accent"
+                app:strokeWidth="1.5dp" />
 
             <TextView
                 android:layout_width="wrap_content"

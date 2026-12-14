@@ -1,15 +1,37 @@
 <resources xmlns:tools="http://schemas.android.com/tools">
     <style name="Base.Theme.ArcMove" parent="Theme.Material3.Dark.NoActionBar">
-        <item name="colorPrimary">@color/arc_cyan</item>
-        <item name="colorOnPrimary">@color/arc_bg_dark</item>
-        <item name="colorSecondary">@color/arc_emerald</item>
+        <item name="colorPrimary">@color/arc_blue_primary</item>
+        <item name="colorOnPrimary">@color/white</item>
+        <item name="colorSecondary">@color/arc_blue_accent</item>
         <item name="colorSurface">@color/arc_surface</item>
         <item name="colorOnSurface">@color/arc_text_primary</item>
         <item name="android:colorBackground">@color/arc_bg_dark</item>
         <item name="android:windowBackground">@color/arc_bg_dark</item>
         <item name="android:statusBarColor">@color/arc_bg_dark</item>
         <item name="android:navigationBarColor">@color/arc_bg_dark</item>
+        <item name="android:windowLightStatusBar">false</item>
     </style>
 
     <style name="Theme.ArcMove" parent="Base.Theme.ArcMove" />
+
+    <!-- ShapeAppearance overlays for crisp Knight logo clipping -->
+    <style name="ShapeAppearance.ArcMove.Circle" parent="">
+        <item name="cornerFamily">rounded</item>
+        <item name="cornerSize">50%</item>
+    </style>
+
+    <style name="ShapeAppearance.ArcMove.Rounded14" parent="">
+        <item name="cornerFamily">rounded</item>
+        <item name="cornerSize">14dp</item>
+    </style>
+
+    <style name="ShapeAppearance.ArcMove.Rounded12" parent="">
+        <item name="cornerFamily">rounded</item>
+        <item name="cornerSize">12dp</item>
+    </style>
+
+    <style name="ShapeAppearance.ArcMove.Rounded6" parent="">
+        <item name="cornerFamily">rounded</item>
+        <item name="cornerSize">6dp</item>
+    </style>
 </resources>

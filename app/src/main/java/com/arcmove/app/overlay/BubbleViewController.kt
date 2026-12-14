@@ -141,12 +141,10 @@ class BubbleViewController(
     }
 
     private fun updateBubbleAppearance(state: ArcMoveUiState) {
-        val bgRes = if (state.isAnalysisEnabled) {
-            R.drawable.bg_bubble_active
-        } else {
-            R.drawable.bg_bubble_inactive
-        }
-        bubbleBinding.bubbleContainer.setBackgroundResource(bgRes)
+        val density = themedContext.resources.displayMetrics.density
+        val strokeDp = if (state.isAnalysisEnabled) 2.2f else 1.5f
+        bubbleBinding.bubbleContainer.strokeWidth = strokeDp * density
+        bubbleBinding.bubbleContainer.elevation = (if (state.isAnalysisEnabled) 10f else 6f) * density
     }
 
     private fun updateStatusPill(state: ArcMoveUiState) {
@@ -156,7 +154,7 @@ class BubbleViewController(
 
         val colorRes = when (state.overlayStatus) {
             OverlayStatus.READY -> if (state.isAnalysisEnabled) R.color.arc_emerald else R.color.arc_text_secondary
-            OverlayStatus.CALIBRATING, OverlayStatus.SCANNING, OverlayStatus.ANALYZING -> R.color.arc_cyan
+            OverlayStatus.CALIBRATING, OverlayStatus.SCANNING, OverlayStatus.ANALYZING -> R.color.arc_blue_accent
             OverlayStatus.BOARD_UNREADABLE -> R.color.arc_amber
             OverlayStatus.PROJECTION_STOPPED -> R.color.arc_coral
         }
@@ -175,13 +173,13 @@ class BubbleViewController(
                 if (isWhite) R.drawable.bg_segment_selected else R.drawable.bg_segment_unselected
             )
             popupBinding.btnSideWhite.setTextColor(
-                ContextCompat.getColor(themedContext, if (isWhite) R.color.arc_bg_dark else R.color.arc_text_primary)
+                ContextCompat.getColor(themedContext, if (isWhite) R.color.white else R.color.arc_text_primary)
             )
             popupBinding.btnSideBlack.setBackgroundResource(
                 if (!isWhite) R.drawable.bg_segment_selected else R.drawable.bg_segment_unselected
             )
             popupBinding.btnSideBlack.setTextColor(
-                ContextCompat.getColor(themedContext, if (!isWhite) R.color.arc_bg_dark else R.color.arc_text_primary)
+                ContextCompat.getColor(themedContext, if (!isWhite) R.color.white else R.color.arc_text_primary)
             )
 
             val isBullet = state.speedPreset == AnalysisSpeedPreset.BULLET
@@ -191,26 +189,30 @@ class BubbleViewController(
                 if (isBullet) R.drawable.bg_segment_selected else R.drawable.bg_segment_unselected
             )
             popupBinding.btnSpeedBullet.setTextColor(
-                ContextCompat.getColor(themedContext, if (isBullet) R.color.arc_bg_dark else R.color.arc_text_primary)
+                ContextCompat.getColor(themedContext, if (isBullet) R.color.white else R.color.arc_text_primary)
             )
             popupBinding.btnSpeedBlitz.setBackgroundResource(
                 if (isBlitz) R.drawable.bg_segment_selected else R.drawable.bg_segment_unselected
             )
             popupBinding.btnSpeedBlitz.setTextColor(
-                ContextCompat.getColor(themedContext, if (isBlitz) R.color.arc_bg_dark else R.color.arc_text_primary)
+                ContextCompat.getColor(themedContext, if (isBlitz) R.color.white else R.color.arc_text_primary)
             )
             popupBinding.btnSpeedRapid.setBackgroundResource(
                 if (isRapid) R.drawable.bg_segment_selected else R.drawable.bg_segment_unselected
             )
             popupBinding.btnSpeedRapid.setTextColor(
-                ContextCompat.getColor(themedContext, if (isRapid) R.color.arc_bg_dark else R.color.arc_text_primary)
+                ContextCompat.getColor(themedContext, if (isRapid) R.color.white else R.color.arc_text_primary)
             )
 
             val isMode1 = state.activeMode == AssistMode.EVERY_TURN
             val isMode2 = state.activeMode == AssistMode.ON_DEMAND_CLOCK
 
-            popupBinding.rbMode1.isChecked = isMode1
-            popupBinding.rbMode2.isChecked = isMode2
+            popupBinding.ivRadioMode1.setImageResource(
+                if (isMode1) R.drawable.ic_radio_checked else R.drawable.ic_radio_unchecked
+            )
+            popupBinding.ivRadioMode2.setImageResource(
+                if (isMode2) R.drawable.ic_radio_checked else R.drawable.ic_radio_unchecked
+            )
 
             popupBinding.cardMode1.setBackgroundResource(
                 if (isMode1) R.drawable.bg_mode_radio_selected else R.drawable.bg_mode_radio_unselected

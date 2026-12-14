@@ -3,6 +3,7 @@ package com.arcmove.app.ui
 import android.Manifest
 import android.content.Intent
 import android.content.res.ColorStateList
+import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
@@ -13,16 +14,19 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import com.arcmove.app.BuildConfig
 import com.arcmove.app.R
 import com.arcmove.app.databinding.ActivityMainBinding
 import com.arcmove.app.databinding.ItemMoveCandidateBinding
@@ -56,6 +60,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var licenseManager: LicenseManager
     private var analysisJob: Job? = null
     private var licenseCheckJob: Job? = null
+    private var isAdvancedExpanded: Boolean = false
     private var isConsoleExpanded: Boolean = false
     private var activeGuideDialog: AlertDialog? = null
     private var activeBlockingDialog: AlertDialog? = null
@@ -81,9 +86,18 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        enableEdgeToEdge()
+        val darkNavColor = Color.parseColor("#0F172A")
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(darkNavColor),
+            navigationBarStyle = SystemBarStyle.dark(darkNavColor)
+        )
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
+
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
 
         ViewCompat.setOnApplyWindowInsetsListener(binding.main) { view, insets ->
             val systemBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
@@ -342,6 +356,8 @@ class MainActivity : AppCompatActivity() {
             binding.etFenInput.setText(DEFAULT_TACTICAL_FEN)
         }
         binding.etClockThresholdSec.setText(prefsManager.loadClockThresholdSeconds().toString())
+        binding.cardEngineConsole.visibility = if (BuildConfig.DEBUG) View.VISIBLE else View.GONE
+        updateAdvancedExpansionUi()
         updateConsoleExpansionUi()
     }
 
@@ -359,8 +375,9 @@ class MainActivity : AppCompatActivity() {
             showModeGuideDialog(highlightMode = ArcMoveStateHolder.currentState.activeMode)
         }
 
-        binding.btnOpenModeGuide.setOnClickListener {
-            showModeGuideDialog(highlightMode = ArcMoveStateHolder.currentState.activeMode)
+        binding.headerAdvancedSettings.setOnClickListener {
+            isAdvancedExpanded = !isAdvancedExpanded
+            updateAdvancedExpansionUi()
         }
 
         binding.cardDashMode2.setOnClickListener {
@@ -526,6 +543,13 @@ class MainActivity : AppCompatActivity() {
         dialog.show()
     }
 
+    private fun updateAdvancedExpansionUi() {
+        binding.llAdvancedSettingsBody.visibility = if (isAdvancedExpanded) View.VISIBLE else View.GONE
+        binding.tvAdvancedToggle.text = getString(
+            if (isAdvancedExpanded) R.string.console_toggle_hide else R.string.console_toggle_show
+        )
+    }
+
     private fun updateConsoleExpansionUi() {
         binding.llEngineConsoleBody.visibility = if (isConsoleExpanded) View.VISIBLE else View.GONE
         binding.tvConsoleToggle.text = getString(
@@ -617,7 +641,7 @@ class MainActivity : AppCompatActivity() {
             binding.btnToggleService.backgroundTintList = ColorStateList.valueOf(
                 ContextCompat.getColor(this, R.color.arc_coral)
             )
-            binding.btnToggleService.setTextColor(ContextCompat.getColor(this, R.color.arc_bg_dark))
+            binding.btnToggleService.setTextColor(ContextCompat.getColor(this, R.color.white))
         } else {
             binding.tvServiceBadge.text = getString(R.string.service_status_stopped)
             binding.tvServiceBadge.setBackgroundResource(R.drawable.bg_badge_missing)
@@ -625,9 +649,9 @@ class MainActivity : AppCompatActivity() {
 
             binding.btnToggleService.text = getString(R.string.btn_start_arcmove)
             binding.btnToggleService.backgroundTintList = ColorStateList.valueOf(
-                ContextCompat.getColor(this, R.color.arc_cyan)
+                ContextCompat.getColor(this, R.color.arc_blue_primary)
             )
-            binding.btnToggleService.setTextColor(ContextCompat.getColor(this, R.color.arc_bg_dark))
+            binding.btnToggleService.setTextColor(ContextCompat.getColor(this, R.color.white))
         }
 
         binding.cardDashMode2.setBackgroundResource(
@@ -647,16 +671,18 @@ class MainActivity : AppCompatActivity() {
 
         val analysisText = if (state.isAnalysisEnabled) "Aktif" else "Nonaktif"
         val modeText = when (state.activeMode) {
-            AssistMode.EVERY_TURN -> "Mode 1 (Auto-Detect)"
-            AssistMode.ON_DEMAND_CLOCK -> "Mode 2 (Manual Scan)"
+            AssistMode.EVERY_TURN -> "Mode 1 (Otomatis)"
+            AssistMode.ON_DEMAND_CLOCK -> "Mode 2 (Manual 1-Ketuk)"
         }
         val sideText = if (state.playerSide == PlayerSide.WHITE) "Putih" else "Hitam"
         val calibrationText = state.calibration?.let { cal ->
             val clockSuffix = if (cal.clockRect != null) " + Jam" else ""
             "Auto (${cal.boardRect.width()}px$clockSuffix)"
         } ?: "Auto saat mulai"
+        val statusText = state.overlayStatusMessage?.takeIf { it.isNotBlank() }
+            ?: state.overlayStatus.defaultLabel
         binding.tvLiveStateSummary.text =
-            "Analisis: $analysisText  •  $modeText  •  Sisi: $sideText\nKalibrasi: $calibrationText  •  Status: ${state.overlayStatusMessage}"
+            "Analisis: $analysisText  •  $modeText  •  Sisi: $sideText\nKalibrasi: $calibrationText  •  Status: $statusText"
     }
 
     private fun refreshPermissionStatuses() {
@@ -692,6 +718,20 @@ class MainActivity : AppCompatActivity() {
         )
         binding.btnGrantNotification.text = getString(
             if (notifGranted) R.string.btn_open_settings else R.string.btn_grant_permission
+        )
+
+        val batteryExempt = PermissionHelper.isIgnoringBatteryOptimizations(this)
+        binding.tvBatteryStatus.text = getString(
+            if (batteryExempt) R.string.status_granted else R.string.status_recommended
+        )
+        binding.tvBatteryStatus.setBackgroundResource(
+            if (batteryExempt) R.drawable.bg_badge_ok else R.drawable.bg_badge_blue
+        )
+        binding.tvBatteryStatus.setTextColor(
+            ContextCompat.getColor(
+                this,
+                if (batteryExempt) R.color.arc_emerald else R.color.arc_blue_accent
+            )
         )
     }
 

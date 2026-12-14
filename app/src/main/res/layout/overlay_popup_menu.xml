@@ -9,18 +9,23 @@
     android:orientation="vertical"
     android:padding="14dp">
 
-    <!-- Header Row -->
+    <!-- Header Row: 24dp Knight Logo + ArcMove + compact ? button + Close × -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:gravity="center_vertical"
         android:orientation="horizontal">
 
-        <ImageView
-            android:layout_width="22dp"
-            android:layout_height="22dp"
-            android:contentDescription="@null"
-            android:src="@drawable/ic_arcmove_logo" />
+        <com.google.android.material.imageview.ShapeableImageView
+            android:layout_width="24dp"
+            android:layout_height="24dp"
+            android:contentDescription="@string/app_name"
+            android:padding="1dp"
+            android:scaleType="centerCrop"
+            android:src="@drawable/ic_arcmove_logo"
+            app:shapeAppearanceOverlay="@style/ShapeAppearance.ArcMove.Rounded6"
+            app:strokeColor="@color/arc_blue_accent"
+            app:strokeWidth="1dp" />
 
         <TextView
             android:layout_width="0dp"
@@ -32,13 +37,28 @@
             android:textSize="15sp"
             android:textStyle="bold" />
 
+        <TextView
+            android:id="@+id/btnPopupModeGuide"
+            android:layout_width="26dp"
+            android:layout_height="26dp"
+            android:layout_marginEnd="6dp"
+            android:background="@drawable/bg_segment_unselected"
+            android:clickable="true"
+            android:contentDescription="@string/btn_mode_guide_info_desc"
+            android:focusable="true"
+            android:gravity="center"
+            android:text="\?"
+            android:textColor="@color/arc_blue_accent"
+            android:textSize="13sp"
+            android:textStyle="bold" />
+
         <ImageButton
             android:id="@+id/btnClosePopup"
-            android:layout_width="28dp"
-            android:layout_height="28dp"
+            android:layout_width="26dp"
+            android:layout_height="26dp"
             android:background="?attr/selectableItemBackgroundBorderless"
             android:contentDescription="@string/popup_close_desc"
-            android:padding="4dp"
+            android:padding="3dp"
             android:src="@drawable/ic_close_small" />
     </LinearLayout>
 
@@ -67,7 +87,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:minHeight="0dp"
-            app:thumbTint="@color/arc_text_primary"
+            app:thumbTint="@color/white"
             app:trackTint="@color/switch_track_selector" />
     </LinearLayout>
 
@@ -98,7 +118,7 @@
             android:focusable="true"
             android:gravity="center"
             android:text="@string/side_white"
-            android:textColor="@color/arc_bg_dark"
+            android:textColor="@color/white"
             android:textSize="12sp"
             android:textStyle="bold" />
 
@@ -160,7 +180,7 @@
             android:focusable="true"
             android:gravity="center"
             android:text="@string/speed_blitz"
-            android:textColor="@color/arc_bg_dark"
+            android:textColor="@color/white"
             android:textSize="11sp"
             android:textStyle="bold" />
 
@@ -180,7 +200,7 @@
             android:textStyle="bold" />
     </LinearLayout>
 
-    <!-- Assist Modes (ONLY Mode 1 Auto-Detect & Mode 2 Manual Scan) -->
+    <!-- Assist Modes (ONLY Mode 2 Manual 1-Ketuk & Mode 1 Otomatis, crisp 18dp circular radio icons) -->
     <TextView
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
@@ -190,7 +210,7 @@
         android:textSize="11sp"
         android:textStyle="bold" />
 
-    <!-- Mode 2 Card (Manual Scan - Recommended) -->
+    <!-- Mode 2 Card (Manual 1-Ketuk - Recommended) -->
     <LinearLayout
         android:id="@+id/cardMode2"
         android:layout_width="match_parent"
@@ -204,19 +224,19 @@
         android:paddingHorizontal="9dp"
         android:paddingVertical="7dp">
 
-        <RadioButton
-            android:id="@+id/rbMode2"
+        <ImageView
+            android:id="@+id/ivRadioMode2"
             android:layout_width="18dp"
             android:layout_height="18dp"
             android:layout_marginTop="1dp"
-            android:buttonTint="@color/arc_cyan"
-            android:clickable="false"
-            android:focusable="false" />
+            android:contentDescription="@null"
+            android:scaleType="fitCenter"
+            android:src="@drawable/ic_radio_checked" />
 
         <LinearLayout
             android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_marginStart="7dp"
+            android:layout_marginStart="8dp"
             android:layout_weight="1"
             android:orientation="vertical">
 
@@ -261,7 +281,7 @@
         </LinearLayout>
     </LinearLayout>
 
-    <!-- Mode 1 Card (Auto-Detect) -->
+    <!-- Mode 1 Card (Otomatis) -->
     <LinearLayout
         android:id="@+id/cardMode1"
         android:layout_width="match_parent"
@@ -275,19 +295,19 @@
         android:paddingHorizontal="9dp"
         android:paddingVertical="7dp">
 
-        <RadioButton
-            android:id="@+id/rbMode1"
+        <ImageView
+            android:id="@+id/ivRadioMode1"
             android:layout_width="18dp"
             android:layout_height="18dp"
             android:layout_marginTop="1dp"
-            android:buttonTint="@color/arc_cyan"
-            android:clickable="false"
-            android:focusable="false" />
+            android:contentDescription="@null"
+            android:scaleType="fitCenter"
+            android:src="@drawable/ic_radio_unchecked" />
 
         <LinearLayout
             android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_marginStart="7dp"
+            android:layout_marginStart="8dp"
             android:layout_weight="1"
             android:orientation="vertical">
 
@@ -312,11 +332,11 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginStart="4dp"
-                    android:background="@drawable/bg_badge_missing"
+                    android:background="@drawable/bg_badge_blue"
                     android:paddingHorizontal="6dp"
                     android:paddingVertical="1dp"
                     android:text="@string/badge_auto_detect"
-                    android:textColor="@color/arc_amber"
+                    android:textColor="@color/arc_blue_accent"
                     android:textSize="9sp"
                     android:textStyle="bold" />
             </LinearLayout>
@@ -332,7 +352,7 @@
         </LinearLayout>
     </LinearLayout>
 
-    <!-- Action Buttons -->
+    <!-- Primary Action: Pindai Sekarang (ArcMove Blue CTA, white bold text) -->
     <TextView
         android:id="@+id/btnScanNow"
         android:layout_width="match_parent"
@@ -343,52 +363,54 @@
         android:focusable="true"
         android:gravity="center"
         android:text="@string/btn_scan_now"
-        android:textColor="@color/arc_bg_dark"
+        android:textColor="@color/white"
         android:textSize="12sp"
         android:textStyle="bold"
         android:visibility="visible" />
 
-    <TextView
-        android:id="@+id/btnRecalibrateAuto"
+    <!-- Compact 2-Column Row: Kalibrasi Ulang & Papan Awal ✓ -->
+    <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="33dp"
         android:layout_marginTop="6dp"
-        android:background="@drawable/bg_secondary_button"
-        android:clickable="true"
-        android:focusable="true"
-        android:gravity="center"
-        android:text="@string/btn_recalibrate_auto"
-        android:textColor="@color/arc_cyan"
-        android:textSize="11.5sp"
-        android:textStyle="bold" />
+        android:orientation="horizontal">
 
-    <TextView
-        android:id="@+id/btnLearnStartingBoard"
-        android:layout_width="match_parent"
-        android:layout_height="33dp"
-        android:layout_marginTop="6dp"
-        android:background="@drawable/bg_secondary_button"
-        android:clickable="true"
-        android:focusable="true"
-        android:gravity="center"
-        android:text="@string/btn_learn_starting_board"
-        android:textColor="@color/arc_emerald"
-        android:textSize="11.5sp"
-        android:textStyle="bold" />
+        <TextView
+            android:id="@+id/btnRecalibrateAuto"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_marginEnd="3dp"
+            android:layout_weight="1"
+            android:background="@drawable/bg_secondary_button"
+            android:clickable="true"
+            android:ellipsize="end"
+            android:focusable="true"
+            android:gravity="center"
+            android:maxLines="1"
+            android:paddingHorizontal="4dp"
+            android:text="@string/btn_recalibrate_auto"
+            android:textColor="@color/arc_blue_accent"
+            android:textSize="11sp"
+            android:textStyle="bold" />
 
-    <TextView
-        android:id="@+id/btnPopupModeGuide"
-        android:layout_width="match_parent"
-        android:layout_height="31dp"
-        android:layout_marginTop="6dp"
-        android:background="@drawable/bg_secondary_button"
-        android:clickable="true"
-        android:focusable="true"
-        android:gravity="center"
-        android:text="@string/btn_popup_mode_guide"
-        android:textColor="@color/arc_text_secondary"
-        android:textSize="11sp"
-        android:textStyle="bold" />
+        <TextView
+            android:id="@+id/btnLearnStartingBoard"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_marginStart="3dp"
+            android:layout_weight="1"
+            android:background="@drawable/bg_secondary_button"
+            android:clickable="true"
+            android:ellipsize="end"
+            android:focusable="true"
+            android:gravity="center"
+            android:maxLines="1"
+            android:paddingHorizontal="4dp"
+            android:text="@string/btn_learn_starting_board"
+            android:textColor="@color/arc_emerald"
+            android:textSize="11sp"
+            android:textStyle="bold" />
+    </LinearLayout>
 
     <TextView
         android:id="@+id/btnCloseArcMove"

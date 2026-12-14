@@ -9,6 +9,8 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Rect
 import android.media.projection.MediaProjectionManager
 import android.os.Build
@@ -75,6 +77,7 @@ class ScreenCaptureService : Service() {
     private val captureMutex = Mutex()
 
     private lateinit var notificationManager: NotificationManager
+    private var notificationLargeIcon: Bitmap? = null
     private lateinit var prefsManager: PrefsManager
     private lateinit var captureManager: ScreenCaptureManager
     private lateinit var adaptiveClassifier: AdaptiveTemplateClassifier
@@ -298,6 +301,8 @@ class ScreenCaptureService : Service() {
         clockOcrReader.close()
         pieceClassifier.close()
         stockfishEngine.shutdownAsync()
+        notificationLargeIcon?.let { if (!it.isRecycled) it.recycle() }
+        notificationLargeIcon = null
         // Guard against stale service onDestroy() resetting a newly started instance's state.
         if (activeInstance === this) {
             activeInstance = null
@@ -1528,8 +1533,16 @@ class ScreenCaptureService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val largeIcon = notificationLargeIcon ?: BitmapFactory.decodeResource(
+            resources,
+            R.drawable.ic_arcmove_logo,
+            BitmapFactory.Options().apply { inSampleSize = 4 }
+        )?.also { notificationLargeIcon = it }
+
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_arcmove_logo)
+            .setSmallIcon(R.drawable.ic_arcmove_notif)
+            .setLargeIcon(largeIcon)
+            .setColor(ContextCompat.getColor(this, R.color.arc_blue_primary))
             .setContentTitle(getString(R.string.notif_capture_title))
             .setContentText(getString(R.string.notif_capture_text))
             .setPriority(NotificationCompat.PRIORITY_LOW)

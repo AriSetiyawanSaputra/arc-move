@@ -3,14 +3,17 @@ package com.arcmove.app.ui
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.Color
 import android.os.Bundle
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.View
 import android.view.inputmethod.EditorInfo
+import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.lifecycleScope
 import com.arcmove.app.R
@@ -36,9 +39,18 @@ class LicenseActivationActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        val darkNavColor = Color.parseColor("#0F172A")
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(darkNavColor),
+            navigationBarStyle = SystemBarStyle.dark(darkNavColor)
+        )
         binding = ActivityLicenseActivationBinding.inflate(layoutInflater)
         setContentView(binding.root)
+
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
 
         ViewCompat.setOnApplyWindowInsetsListener(binding.licenseActivationRoot) { view, insets ->
             val systemBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())

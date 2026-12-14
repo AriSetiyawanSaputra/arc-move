@@ -14,28 +14,26 @@
         android:layout_height="wrap_content"
         android:orientation="vertical"
         android:paddingHorizontal="16dp"
-        android:paddingTop="20dp"
+        android:paddingTop="18dp"
         android:paddingBottom="28dp">
 
-        <!-- Brand Header -->
+        <!-- Brand Header: 44dp Knight Logo (rounded-xl + #38BDF8 border) + concise 1-line subtitle -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:gravity="center_vertical"
             android:orientation="horizontal">
 
-            <FrameLayout
+            <com.google.android.material.imageview.ShapeableImageView
                 android:layout_width="44dp"
                 android:layout_height="44dp"
-                android:background="@drawable/bg_bubble_active"
-                android:padding="9dp">
-
-                <ImageView
-                    android:layout_width="match_parent"
-                    android:layout_height="match_parent"
-                    android:contentDescription="@null"
-                    android:src="@drawable/ic_arcmove_logo" />
-            </FrameLayout>
+                android:contentDescription="@string/app_name"
+                android:padding="1.5dp"
+                android:scaleType="centerCrop"
+                android:src="@drawable/ic_arcmove_logo"
+                app:shapeAppearanceOverlay="@style/ShapeAppearance.ArcMove.Rounded12"
+                app:strokeColor="@color/arc_blue_accent"
+                app:strokeWidth="1.5dp" />
 
             <LinearLayout
                 android:layout_width="0dp"
@@ -49,15 +47,17 @@
                     android:layout_height="wrap_content"
                     android:text="@string/app_name"
                     android:textColor="@color/arc_text_primary"
-                    android:textSize="22sp"
+                    android:textSize="21sp"
                     android:textStyle="bold" />
 
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
+                    android:ellipsize="end"
+                    android:maxLines="1"
                     android:text="@string/app_subtitle"
                     android:textColor="@color/arc_text_secondary"
-                    android:textSize="11sp" />
+                    android:textSize="11.5sp" />
             </LinearLayout>
 
             <TextView
@@ -71,7 +71,7 @@
                 android:focusable="true"
                 android:gravity="center"
                 android:text="\?"
-                android:textColor="@color/arc_cyan"
+                android:textColor="@color/arc_blue_accent"
                 android:textSize="15sp"
                 android:textStyle="bold" />
 
@@ -125,7 +125,7 @@
                 android:textStyle="bold" />
         </LinearLayout>
 
-        <!-- Commercial License Status Card (Sub-Fase 2B) -->
+        <!-- Commercial License Status Card -->
         <LinearLayout
             android:id="@+id/cardLicenseStatus"
             android:layout_width="match_parent"
@@ -195,7 +195,7 @@
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="18dp"
+            android:layout_marginTop="14dp"
             android:background="@drawable/bg_dashboard_card"
             android:orientation="vertical"
             android:padding="16dp">
@@ -213,6 +213,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
+                android:lineSpacingMultiplier="1.2"
                 android:textColor="@color/arc_text_secondary"
                 android:textSize="12sp" />
 
@@ -223,14 +224,14 @@
                 android:layout_marginTop="12dp"
                 android:text="@string/btn_start_arcmove"
                 android:textAllCaps="false"
-                android:textColor="@color/arc_bg_dark"
+                android:textColor="@color/white"
                 android:textSize="14sp"
                 android:textStyle="bold"
-                app:backgroundTint="@color/arc_cyan"
+                app:backgroundTint="@color/arc_blue_primary"
                 app:cornerRadius="12dp" />
         </LinearLayout>
 
-        <!-- Card 2: Mode Selection & Usage Guide (Mode 1 & Mode 2 only) -->
+        <!-- Card 2: Mode Selection (clean single help entry in header; no duplicate button) -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -239,37 +240,15 @@
             android:orientation="vertical"
             android:padding="16dp">
 
-            <LinearLayout
-                android:layout_width="match_parent"
+            <TextView
+                android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:gravity="center_vertical"
-                android:orientation="horizontal">
+                android:text="@string/section_mode_guide"
+                android:textColor="@color/arc_text_primary"
+                android:textSize="15sp"
+                android:textStyle="bold" />
 
-                <TextView
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:text="@string/section_mode_guide"
-                    android:textColor="@color/arc_text_primary"
-                    android:textSize="15sp"
-                    android:textStyle="bold" />
-
-                <TextView
-                    android:id="@+id/btnOpenModeGuide"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:background="@drawable/bg_segment_unselected"
-                    android:clickable="true"
-                    android:focusable="true"
-                    android:paddingHorizontal="10dp"
-                    android:paddingVertical="4dp"
-                    android:text="@string/btn_popup_mode_guide"
-                    android:textColor="@color/arc_cyan"
-                    android:textSize="11sp"
-                    android:textStyle="bold" />
-            </LinearLayout>
-
-            <!-- Mode 2: Manual Scan (Recommended) -->
+            <!-- Mode 2: Manual 1-Ketuk (Recommended) -->
             <LinearLayout
                 android:id="@+id/cardDashMode2"
                 android:layout_width="match_parent"
@@ -314,10 +293,10 @@
                     android:layout_marginTop="4dp"
                     android:text="@string/mode_2_desc"
                     android:textColor="@color/arc_text_secondary"
-                    android:textSize="11sp" />
+                    android:textSize="11.5sp" />
             </LinearLayout>
 
-            <!-- Mode 1: Auto-Detect -->
+            <!-- Mode 1: Otomatis -->
             <LinearLayout
                 android:id="@+id/cardDashMode1"
                 android:layout_width="match_parent"
@@ -347,11 +326,11 @@
                     <TextView
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:background="@drawable/bg_badge_missing"
+                        android:background="@drawable/bg_badge_blue"
                         android:paddingHorizontal="8dp"
                         android:paddingVertical="2dp"
                         android:text="@string/badge_auto_detect"
-                        android:textColor="@color/arc_amber"
+                        android:textColor="@color/arc_blue_accent"
                         android:textSize="10sp"
                         android:textStyle="bold" />
                 </LinearLayout>
@@ -362,11 +341,11 @@
                     android:layout_marginTop="4dp"
                     android:text="@string/mode_1_desc"
                     android:textColor="@color/arc_text_secondary"
-                    android:textSize="11sp" />
+                    android:textSize="11.5sp" />
             </LinearLayout>
         </LinearLayout>
 
-        <!-- Card 3: System Permissions -->
+        <!-- Card 3: System Permissions (consistent rows for Overlay, Notification, Battery Optimization) -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -444,10 +423,10 @@
                     android:paddingHorizontal="12dp"
                     android:text="@string/btn_grant_permission"
                     android:textAllCaps="false"
-                    android:textColor="@color/arc_cyan"
+                    android:textColor="@color/arc_blue_accent"
                     android:textSize="12sp"
                     app:cornerRadius="10dp"
-                    app:strokeColor="@color/arc_cyan" />
+                    app:strokeColor="@color/arc_blue_accent" />
             </LinearLayout>
 
             <View
@@ -517,27 +496,86 @@
                     android:paddingHorizontal="12dp"
                     android:text="@string/btn_grant_permission"
                     android:textAllCaps="false"
-                    android:textColor="@color/arc_cyan"
+                    android:textColor="@color/arc_blue_accent"
                     android:textSize="12sp"
                     app:cornerRadius="10dp"
-                    app:strokeColor="@color/arc_cyan" />
+                    app:strokeColor="@color/arc_blue_accent" />
             </LinearLayout>
 
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/btnBatteryOptimization"
-                style="@style/Widget.Material3.Button.TextButton"
-                android:layout_width="wrap_content"
-                android:layout_height="36dp"
-                android:layout_marginTop="8dp"
-                android:minHeight="0dp"
-                android:paddingHorizontal="4dp"
-                android:text="@string/btn_battery_optimization"
-                android:textAllCaps="false"
-                android:textColor="@color/arc_text_secondary"
-                android:textSize="11sp" />
+            <View
+                android:layout_width="match_parent"
+                android:layout_height="1dp"
+                android:layout_marginVertical="12dp"
+                android:background="@color/arc_border" />
+
+            <!-- Battery Optimization Row (consistent badge + Pengaturan button) -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <LinearLayout
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="@string/perm_battery_title"
+                            android:textColor="@color/arc_text_primary"
+                            android:textSize="13sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/tvBatteryStatus"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="8dp"
+                            android:background="@drawable/bg_badge_blue"
+                            android:paddingHorizontal="8dp"
+                            android:paddingVertical="2dp"
+                            android:text="@string/status_recommended"
+                            android:textColor="@color/arc_blue_accent"
+                            android:textSize="10sp"
+                            android:textStyle="bold" />
+                    </LinearLayout>
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:text="@string/perm_battery_desc"
+                        android:textColor="@color/arc_text_secondary"
+                        android:textSize="11sp" />
+                </LinearLayout>
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnBatteryOptimization"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="38dp"
+                    android:layout_marginStart="8dp"
+                    android:minWidth="0dp"
+                    android:paddingHorizontal="12dp"
+                    android:text="@string/btn_open_settings"
+                    android:textAllCaps="false"
+                    android:textColor="@color/arc_blue_accent"
+                    android:textSize="12sp"
+                    app:cornerRadius="10dp"
+                    app:strokeColor="@color/arc_blue_accent" />
+            </LinearLayout>
         </LinearLayout>
 
-        <!-- Card 4: Advanced Settings (Mode 2 Clock Threshold) -->
+        <!-- Card 4: Collapsible Advanced Settings (collapsed by default) -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -546,58 +584,88 @@
             android:orientation="vertical"
             android:padding="16dp">
 
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="@string/section_advanced_settings"
-                android:textColor="@color/arc_text_primary"
-                android:textSize="15sp"
-                android:textStyle="bold" />
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="10dp"
-                android:text="@string/label_clock_threshold"
-                android:textColor="@color/arc_text_secondary"
-                android:textSize="12sp"
-                android:textStyle="bold" />
-
-            <EditText
-                android:id="@+id/etClockThresholdSec"
+            <LinearLayout
+                android:id="@+id/headerAdvancedSettings"
                 android:layout_width="match_parent"
-                android:layout_height="42dp"
-                android:layout_marginTop="6dp"
-                android:background="@drawable/bg_input_field"
-                android:importantForAutofill="no"
-                android:inputType="number"
-                android:paddingHorizontal="12dp"
-                android:singleLine="true"
-                android:textColor="@color/arc_text_primary"
-                android:textSize="13sp" />
+                android:layout_height="wrap_content"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
 
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/btnSaveAdvancedSettings"
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="@string/section_advanced_settings"
+                    android:textColor="@color/arc_text_primary"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/tvAdvancedToggle"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="@string/console_toggle_show"
+                    android:textColor="@color/arc_blue_accent"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/llAdvancedSettingsBody"
                 android:layout_width="match_parent"
-                android:layout_height="44dp"
-                android:layout_marginTop="12dp"
-                android:text="@string/btn_save_settings"
-                android:textAllCaps="false"
-                android:textColor="@color/arc_bg_dark"
-                android:textSize="13sp"
-                android:textStyle="bold"
-                app:backgroundTint="@color/arc_emerald"
-                app:cornerRadius="10dp" />
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:text="@string/label_clock_threshold"
+                    android:textColor="@color/arc_text_secondary"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
+                <EditText
+                    android:id="@+id/etClockThresholdSec"
+                    android:layout_width="match_parent"
+                    android:layout_height="42dp"
+                    android:layout_marginTop="6dp"
+                    android:background="@drawable/bg_input_field"
+                    android:importantForAutofill="no"
+                    android:inputType="number"
+                    android:paddingHorizontal="12dp"
+                    android:singleLine="true"
+                    android:textColor="@color/arc_text_primary"
+                    android:textSize="13sp" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnSaveAdvancedSettings"
+                    android:layout_width="match_parent"
+                    android:layout_height="44dp"
+                    android:layout_marginTop="12dp"
+                    android:text="@string/btn_save_settings"
+                    android:textAllCaps="false"
+                    android:textColor="@color/white"
+                    android:textSize="13sp"
+                    android:textStyle="bold"
+                    app:backgroundTint="@color/arc_blue_primary"
+                    app:cornerRadius="10dp" />
+            </LinearLayout>
         </LinearLayout>
 
-        <!-- Card 5: Collapsible Stockfish Engine Test Console -->
+        <!-- Card 5: Debug-only Collapsible Stockfish Engine Test Console (hidden on release) -->
         <LinearLayout
+            android:id="@+id/cardEngineConsole"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="14dp"
             android:background="@drawable/bg_dashboard_card"
             android:orientation="vertical"
-            android:padding="16dp">
+            android:padding="16dp"
+            android:visibility="gone">
 
             <LinearLayout
                 android:id="@+id/headerEngineConsole"
@@ -622,7 +690,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:text="@string/console_toggle_show"
-                    android:textColor="@color/arc_cyan"
+                    android:textColor="@color/arc_blue_accent"
                     android:textSize="11sp"
                     android:textStyle="bold" />
             </LinearLayout>
@@ -672,10 +740,10 @@
                         android:layout_weight="1"
                         android:text="@string/btn_analyze_multipv"
                         android:textAllCaps="false"
-                        android:textColor="@color/arc_bg_dark"
+                        android:textColor="@color/white"
                         android:textSize="13sp"
                         android:textStyle="bold"
-                        app:backgroundTint="@color/arc_cyan"
+                        app:backgroundTint="@color/arc_blue_primary"
                         app:cornerRadius="10dp" />
 
                     <com.google.android.material.button.MaterialButton
@@ -702,11 +770,11 @@
                     android:layout_marginTop="8dp"
                     android:text="@string/btn_test_arrows_overlay"
                     android:textAllCaps="false"
-                    android:textColor="@color/arc_cyan"
+                    android:textColor="@color/arc_blue_accent"
                     android:textSize="12sp"
                     android:textStyle="bold"
                     app:cornerRadius="10dp"
-                    app:strokeColor="@color/arc_cyan" />
+                    app:strokeColor="@color/arc_blue_accent" />
 
                 <LinearLayout
                     android:layout_width="match_parent"
@@ -720,7 +788,7 @@
                         android:layout_width="16dp"
                         android:layout_height="16dp"
                         android:layout_marginEnd="8dp"
-                        android:indeterminateTint="@color/arc_cyan"
+                        android:indeterminateTint="@color/arc_blue_accent"
                         android:visibility="gone" />
 
                     <TextView

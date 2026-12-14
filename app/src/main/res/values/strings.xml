@@ -1,6 +1,6 @@
 <resources>
     <string name="app_name">ArcMove</string>
-    <string name="app_subtitle">Visual Chess Analysis Overlay — Chess.com Firefox</string>
+    <string name="app_subtitle">Analisis Papan Catur Android</string>
 
     <!-- Commercial License Activation & Status (Sub-Fase 2B) -->
     <string name="license_activation_title">Aktivasi Lisensi ArcMove</string>
@@ -36,22 +36,25 @@
     <string name="perm_overlay_title">Display Over Other Apps</string>
     <string name="perm_overlay_desc">Wajib agar gelembung &amp; panah tampil di atas browser Firefox.</string>
     <string name="perm_notification_title">Notifikasi Layanan</string>
-    <string name="perm_notification_desc">Diperlukan Android 13+ untuk menjaga Foreground Service stabil.</string>
+    <string name="perm_notification_desc">Diperlukan Android 13+ untuk menjaga layanan overlay stabil.</string>
+    <string name="perm_battery_title">Optimasi Baterai</string>
+    <string name="perm_battery_desc">Cegah sistem memutus layanan saat permainan berlangsung lama.</string>
     <string name="btn_battery_optimization">Nonaktifkan Optimasi Baterai (Disarankan)</string>
     <string name="status_granted">Aktif</string>
     <string name="status_missing">Belum Diizinkan</string>
+    <string name="status_recommended">Disarankan</string>
     <string name="btn_grant_permission">Izinkan</string>
     <string name="btn_open_settings">Pengaturan</string>
 
     <!-- Mode Selection & Guide (Sub-Fase 2A) -->
-    <string name="section_mode_guide">Pilihan &amp; Panduan Mode</string>
+    <string name="section_mode_guide">Pilihan Mode</string>
     <string name="btn_mode_guide_info_desc">Buka panduan &amp; peringatan penggunaan mode</string>
-    <string name="badge_auto_detect">Auto</string>
+    <string name="badge_auto_detect">Otomatis</string>
     <string name="badge_recommended">Disarankan</string>
-    <string name="mode_1_title">Mode 1: Auto-Detect</string>
-    <string name="mode_1_desc">Deteksi giliran otomatis &amp; Sticky Arrows. Jangan scroll Firefox saat bermain.</string>
-    <string name="mode_2_title">Mode 2: Manual Scan</string>
-    <string name="mode_2_desc">1-ketuk pindai papan aktual (Force Reset). Hemat baterai &amp; akurat di game cepat.</string>
+    <string name="mode_1_title">Mode 1: Otomatis</string>
+    <string name="mode_1_desc">Deteksi giliran otomatis dengan panah menempel. Jangan scroll Firefox saat bermain.</string>
+    <string name="mode_2_title">Mode 2: Manual 1-Ketuk</string>
+    <string name="mode_2_desc">1 ketukan untuk memindai posisi papan saat ini. Hemat baterai &amp; akurat di game cepat.</string>
 
     <!-- Usage Guide Dialog Content -->
     <string name="guide_dialog_title">Panduan &amp; Peringatan Penggunaan</string>
@@ -101,9 +104,9 @@
     <string name="speed_blitz">Blitz</string>
     <string name="speed_rapid">Rapid</string>
     <string name="popup_label_mode">Mode Bantuan</string>
-    <string name="btn_recalibrate_auto">Kalibrasi Ulang (Auto)</string>
-    <string name="btn_learn_starting_board">Pelajari Papan Awal</string>
-    <string name="btn_learn_starting_board_done">Pelajari Papan Awal ✓</string>
+    <string name="btn_recalibrate_auto">Kalibrasi Ulang</string>
+    <string name="btn_learn_starting_board">Papan Awal</string>
+    <string name="btn_learn_starting_board_done">Papan Awal ✓</string>
     <string name="btn_scan_now">Pindai Sekarang</string>
     <string name="btn_test_default_arrows">Uji Panah Default</string>
     <string name="btn_popup_mode_guide">Panduan &amp; Tips Firefox (?)</string>

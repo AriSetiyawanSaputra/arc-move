@@ -3,9 +3,10 @@
     <color name="black">#FF000000</color>
     <color name="white">#FFFFFFFF</color>
 
-    <!-- ArcMove Dark Tactical Palette (PRD.md) -->
+    <!-- ArcMove Blue Brand Palette (aligned with https://arcmove.web.id) -->
     <color name="arc_bg_dark">#FF0F172A</color>
     <color name="arc_surface">#FF1E293B</color>
+    <color name="arc_surface_deep">#FF162032</color>
     <color name="arc_surface_elevated">#FF263449</color>
     <color name="arc_border">#FF334155</color>
     <color name="arc_border_subtle">#FF1E293B</color>
@@ -13,11 +14,15 @@
     <color name="arc_text_primary">#FFF8FAFC</color>
     <color name="arc_text_secondary">#FF94A3B8</color>
 
-    <color name="arc_cyan">#FF00D2FF</color>
-    <color name="arc_cyan_tint">#2200D2FF</color>
     <color name="arc_blue_primary">#FF2563EB</color>
+    <color name="arc_blue_pressed">#FF1D4ED8</color>
     <color name="arc_blue_accent">#FF38BDF8</color>
     <color name="arc_blue_tint">#222563EB</color>
+    <color name="arc_blue_card_tint">#591E3A8A</color>
+
+    <!-- Legacy/engine accents kept for MultiPV arrow/candidate visual hierarchy -->
+    <color name="arc_cyan">#FF38BDF8</color>
+    <color name="arc_cyan_tint">#591E3A8A</color>
     <color name="arc_gold">#FFFFD000</color>
     <color name="arc_gold_tint">#22FFD000</color>
     <color name="arc_coral">#FFFF5E5E</color>
