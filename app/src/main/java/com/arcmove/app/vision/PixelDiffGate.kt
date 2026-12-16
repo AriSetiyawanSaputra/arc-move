@@ -29,6 +29,21 @@ class PixelDiffGate(
     }
 
     /**
+     * Returns a non-mutating count of how many of the 64 chess squares in [boardBitmap]
+     * differ from the stored baseline by at least [squareDiffThreshold] (0..255 luma scale).
+     * Returns 0 if no baseline is set.
+     */
+    fun countChangedSquaresFromBaseline(
+        boardBitmap: Bitmap,
+        squareDiffThreshold: Float = maxSquareDiffThreshold
+    ): Int {
+        val baseline = baselineThumbnail ?: return 0
+        if (boardBitmap.isRecycled || boardBitmap.width <= 0 || boardBitmap.height <= 0) return 0
+        val current = extractLumaThumbnail(boardBitmap)
+        return countChangedSquares(baseline, current, squareDiffThreshold)
+    }
+
+    /**
      * Compares [boardBitmap] against the fixed [baselineThumbnail].
      * Returns true on the first frame or when ANY of the 64 squares changes by at least
      * [maxSquareDiffThreshold] (0..255 luma scale). Updates [baselineThumbnail] ONLY when
@@ -77,7 +92,7 @@ class PixelDiffGate(
             } else {
                 source
             }
-            scaled = Bitmap.createScaledBitmap(roiSource, THUMB_DIM, THUMB_DIM, false)
+            scaled = Bitmap.createScaledBitmap(roiSource, THUMB_DIM, THUMB_DIM, true)
             scaled.getPixels(pixels, 0, THUMB_DIM, 0, 0, THUMB_DIM, THUMB_DIM)
         } finally {
             if (scaled != null && scaled !== innerCrop && scaled !== source && !scaled.isRecycled) {
@@ -130,6 +145,39 @@ class PixelDiffGate(
                 }
             }
             return maxDiff
+        }
+
+        /**
+         * Pure Kotlin count of how many of the 64 chess squares changed mean luminance by at least
+         * [squareDiffThreshold] between two 32x32 thumbnails.
+         * A legal chess move ALWAYS alters >= 2 squares (origin + destination).
+         */
+        fun countChangedSquares(
+            a: IntArray,
+            b: IntArray,
+            squareDiffThreshold: Float
+        ): Int {
+            if (a.size != THUMB_DIM * THUMB_DIM || b.size != THUMB_DIM * THUMB_DIM) return 0
+
+            var changed = 0
+            for (sqRow in 0 until 8) {
+                val yStart = sqRow * CELL_DIM
+                for (sqCol in 0 until 8) {
+                    val xStart = sqCol * CELL_DIM
+                    var sum = 0
+                    for (dy in 0 until CELL_DIM) {
+                        val rowOffset = (yStart + dy) * THUMB_DIM + xStart
+                        for (dx in 0 until CELL_DIM) {
+                            sum += abs(a[rowOffset + dx] - b[rowOffset + dx])
+                        }
+                    }
+                    val squareMean = sum.toFloat() / CELL_PIXELS.toFloat()
+                    if (squareMean >= squareDiffThreshold) {
+                        changed++
+                    }
+                }
+            }
+            return changed
         }
     }
 }

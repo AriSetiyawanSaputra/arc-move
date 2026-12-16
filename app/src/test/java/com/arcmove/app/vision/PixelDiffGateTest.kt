@@ -33,5 +33,16 @@ class PixelDiffGateTest {
         val maxSquareDiff = PixelDiffGate.computeMaxSquareDiff(before, after)
         assertEquals(30f, maxSquareDiff, 0.01f)
         assertTrue(maxSquareDiff >= 10f)
+        assertEquals(1, PixelDiffGate.countChangedSquares(before, after, 16f))
+
+        // Now also alter destination square e4 (row 4, col 4) -> 2 squares changed (legal move!)
+        val dstY = 4 * 4
+        val dstX = 4 * 4
+        for (dy in 1..2) {
+            for (dx in 1..2) {
+                after[(dstY + dy) * PixelDiffGate.THUMB_DIM + (dstX + dx)] = 240
+            }
+        }
+        assertEquals(2, PixelDiffGate.countChangedSquares(before, after, 16f))
     }
 }

@@ -91,6 +91,22 @@ class BoardStateTracker(
         }
     }
 
+    /**
+     * Force-syncs tracker to a confirmed post-move [board] and explicit [nextActiveColor]
+     * (used when a player move was confirmed by Sticky Arrows so the tracker stays locked to
+     * the opponent's turn and never falsely re-triggers analysis for the player who just moved).
+     */
+    fun syncToBoard(board: Array<Array<PieceType>>, nextActiveColor: PlayerSide) {
+        val whiteInCheck = isKingAttacked(board, PlayerSide.WHITE)
+        val blackInCheck = isKingAttacked(board, PlayerSide.BLACK)
+        lastStableBoard = board.deepCopy()
+        pendingBoard = board.deepCopy()
+        pendingStreak = requiredStableFrames
+        activeColor = reconcileActiveColorWithChecks(nextActiveColor, whiteInCheck, blackInCheck)
+        updateCastlingRights(board)
+        enPassantTarget = "-"
+    }
+
     fun clear() {
         lastStableBoard = null
         pendingBoard = null
@@ -237,6 +253,9 @@ class BoardStateTracker(
             }
         }
 
+        if (changedSquares < MIN_LEGAL_CHANGED_SQUARES) {
+            return "Perubahan hanya $changedSquares petak (bukan langkah legal; kemungkinan noise atau jari)."
+        }
         if (changedSquares > MAX_LEGAL_CHANGED_SQUARES) {
             return "Terlalu banyak petak berubah sekaligus ($changedSquares petak — kemungkinan modal Game Over)."
         }
@@ -319,8 +338,13 @@ class BoardStateTracker(
     }
 
     /**
-     * Determines whether White moved, Black moved, or BOTH sides moved (2-ply fast reply)
+     * Determines whether White moved, Black moved, or BOTH sides moved (2-ply fast reply/premove)
      * between [prev] and [curr].
+     *
+     * Strictly counts arrivals onto squares NOT previously occupied by the same color, and requires
+     * BOTH a White origin square AND a Black origin square to become empty before classifying
+     * [TransitionKind.BOTH_MOVED] — preventing single-square same-color misclassifications (e.g.
+     * `BP -> BB` while White plays `e2->e4`) from keeping `activeColor` on the player's side.
      */
     private fun analyzeTransition(
         prev: Array<Array<PieceType>>,
@@ -328,8 +352,8 @@ class BoardStateTracker(
     ): TransitionKind {
         var whiteAppeared = 0
         var blackAppeared = 0
-        var whiteVanished = 0
-        var blackVanished = 0
+        var whiteOriginEmptied = 0
+        var blackOriginEmptied = 0
 
         for (r in 0 until 8) {
             for (c in 0 until 8) {
@@ -337,24 +361,24 @@ class BoardStateTracker(
                 val q = curr[r][c]
                 if (p == q) continue
 
-                if (q.isWhite) whiteAppeared++
-                if (q.isBlack) blackAppeared++
-                if (p.isWhite && q.isEmpty) whiteVanished++
-                if (p.isBlack && q.isEmpty) blackVanished++
+                if (q.isWhite && !p.isWhite) whiteAppeared++
+                if (q.isBlack && !p.isBlack) blackAppeared++
+                if (p.isWhite && q.isEmpty) whiteOriginEmptied++
+                if (p.isBlack && q.isEmpty) blackOriginEmptied++
             }
         }
 
-        // If BOTH White and Black pieces appeared at new squares (and vanished from old ones),
-        // two half-moves happened within a single capture interval (e.g., player move + instant bot reply).
-        if (whiteAppeared >= 1 && blackAppeared >= 1) {
+        // True 2-ply (player move + instant opponent reply/premove) ALWAYS vacates at least
+        // one White origin square AND at least one Black origin square.
+        if (whiteOriginEmptied >= 1 && blackOriginEmptied >= 1 && (whiteAppeared >= 1 || blackAppeared >= 1)) {
             return TransitionKind.BOTH_MOVED
         }
 
         return when {
+            whiteOriginEmptied > blackOriginEmptied -> TransitionKind.WHITE_MOVED
+            blackOriginEmptied > whiteOriginEmptied -> TransitionKind.BLACK_MOVED
             whiteAppeared > blackAppeared -> TransitionKind.WHITE_MOVED
             blackAppeared > whiteAppeared -> TransitionKind.BLACK_MOVED
-            whiteVanished > blackVanished -> TransitionKind.WHITE_MOVED
-            blackVanished > whiteVanished -> TransitionKind.BLACK_MOVED
             else -> if (activeColor == PlayerSide.WHITE) TransitionKind.WHITE_MOVED else TransitionKind.BLACK_MOVED
         }
     }
@@ -486,6 +510,7 @@ class BoardStateTracker(
 
     companion object {
         const val DEFAULT_STABLE_FRAMES = 2
+        private const val MIN_LEGAL_CHANGED_SQUARES = 2
         private const val MAX_LEGAL_CHANGED_SQUARES = 8
 
         private val STARTING_BOARD = startingBoard()

@@ -255,4 +255,59 @@ class BoardStateTrackerTest {
         val newGame = feedTwice(tracker, BoardStateTracker.startingBoard())
         assertTrue(newGame is BoardUpdateResult.Updated && newGame.isStartingPosition)
     }
+
+    @Test
+    fun `pawn move with single-square opponent piece-type flicker still switches turn to opponent`() {
+        val tracker = BoardStateTracker()
+        tracker.resetToStartingPosition()
+
+        // White plays 1. e4, while 1 Black square (b7) flickers BP -> BB (no Black origin emptied!).
+        val afterE4WithBlackFlicker = copyBoard(BoardStateTracker.startingBoard())
+        afterE4WithBlackFlicker[6][4] = PieceType.EMPTY
+        afterE4WithBlackFlicker[4][4] = PieceType.WP
+        afterE4WithBlackFlicker[1][1] = PieceType.BB
+
+        val updated = feedTwice(tracker, afterE4WithBlackFlicker) as BoardUpdateResult.Updated
+        assertEquals(
+            "Must switch to BLACK (must NOT falsely classify as BOTH_MOVED)",
+            PlayerSide.BLACK,
+            updated.activeColor
+        )
+    }
+
+    @Test
+    fun `syncToBoard locks tracker to opponent turn so post-move frame does not re-trigger player analysis`() {
+        val tracker = BoardStateTracker()
+        val afterE4 = copyBoard(BoardStateTracker.startingBoard())
+        afterE4[6][4] = PieceType.EMPTY
+        afterE4[4][4] = PieceType.WP
+
+        tracker.syncToBoard(afterE4, PlayerSide.BLACK)
+        assertEquals(PlayerSide.BLACK, tracker.activeColor)
+
+        val next = tracker.onFrame(afterE4)
+        assertTrue(next is BoardUpdateResult.Unchanged)
+        assertEquals(PlayerSide.BLACK, (next as BoardUpdateResult.Unchanged).activeColor)
+    }
+
+    @Test
+    fun `rejects single-square piece disappearance so finger occlusion never flips turn back to player`() {
+        val tracker = BoardStateTracker()
+        tracker.resetToStartingPosition()
+
+        // White plays 1. e4 -> now BLACK's turn
+        val afterE4 = copyBoard(BoardStateTracker.startingBoard())
+        afterE4[6][4] = PieceType.EMPTY
+        afterE4[4][4] = PieceType.WP
+        val afterWhite = feedTwice(tracker, afterE4) as BoardUpdateResult.Updated
+        assertEquals(PlayerSide.BLACK, afterWhite.activeColor)
+
+        // Thumb/shadow temporarily hides 1 Black pawn (a7 -> EMPTY) with ZERO destination square!
+        val singleSquareOcclusion = copyBoard(afterE4)
+        singleSquareOcclusion[1][0] = PieceType.EMPTY
+        tracker.onFrame(singleSquareOcclusion)
+        val result = tracker.onFrame(singleSquareOcclusion)
+        assertTrue("Expected 1-square change to be Rejected, got $result", result is BoardUpdateResult.Rejected)
+        assertEquals(PlayerSide.BLACK, tracker.activeColor)
+    }
 }

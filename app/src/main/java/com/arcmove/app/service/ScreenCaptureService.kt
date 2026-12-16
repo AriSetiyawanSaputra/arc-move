@@ -87,8 +87,10 @@ class ScreenCaptureService : Service() {
 
     private val boardStateTracker = BoardStateTracker()
     private val stickyArrows = StickyArrowStateMachine(requiredStableFrames = 2)
-    private val cleanBoardDiffGate = PixelDiffGate(maxSquareDiffThreshold = 9.5f)
-    private val visibleArrowDiffGate = PixelDiffGate(maxSquareDiffThreshold = 16.0f)
+    private val cleanBoardDiffGate = PixelDiffGate(maxSquareDiffThreshold = 9.0f)
+    private val visibleArrowDiffGate = PixelDiffGate(maxSquareDiffThreshold = 15.0f)
+    private val prePublishDiffGate = PixelDiffGate(maxSquareDiffThreshold = 10.5f)
+    private val displayedCleanSnapshotGate = PixelDiffGate(maxSquareDiffThreshold = 16.0f)
 
     private var monitorJob: Job? = null
     private var oneShotScanJob: Job? = null
@@ -370,6 +372,8 @@ class ScreenCaptureService : Service() {
         stickyArrows.forceReset()
         cleanBoardDiffGate.reset()
         visibleArrowDiffGate.reset()
+        prePublishDiffGate.reset()
+        displayedCleanSnapshotGate.reset()
         lastAnalyzedFen = null
         arrowsBaselineReady = false
         arrowsShownAtMs = 0L
@@ -516,10 +520,89 @@ class ScreenCaptureService : Service() {
     }
 
     /**
+     * Waits until newly displayed (or restored) arrows have genuinely finished compositing onto
+     * the VirtualDisplay (confirmed by differing from the clean P0 snapshot AND remaining static
+     * across 2 consecutive raw frames), then locks [visibleArrowDiffGate].
+     *
+     * Eliminates blink loops caused by locking the baseline before `ArrowOverlayView` finishes
+     * compositing on 60Hz devices.
+     */
+    private suspend fun waitUntilArrowsCompositedAndLockBaseline(
+        calibration: BoardCalibration
+    ): Boolean {
+        val startedAtMs = SystemClock.elapsedRealtime()
+        val stabilityProbe = PixelDiffGate(maxSquareDiffThreshold = 8.0f)
+        var prevFrameHadArrows = false
+
+        val alreadyElapsed = startedAtMs - arrowsShownAtMs
+        val initialDelay = (ARROW_COMPOSITE_INITIAL_WAIT_MS - alreadyElapsed).coerceAtLeast(0L)
+        if (initialDelay > 0L) {
+            delay(initialDelay)
+        }
+
+        while (captureManager.isRunning &&
+            SystemClock.elapsedRealtime() - startedAtMs < ARROW_BASELINE_MAX_WAIT_MS
+        ) {
+            val seqBefore = captureManager.frameSequence
+            captureManager.requestFreshFrame()
+            waitForFreshCaptureFrame(seqBefore, ARROW_COMPOSITE_POLL_MS)
+
+            val rawCrops = captureBoardRawNoHide(calibration, includeClock = false) ?: continue
+            val rawBitmap = rawCrops.boardBitmap
+            if (rawBitmap == null) {
+                rawCrops.recycleAll()
+                continue
+            }
+
+            try {
+                val changedVsClean = displayedCleanSnapshotGate.countChangedSquaresFromBaseline(
+                    rawBitmap,
+                    ARROW_VISIBLE_CONFIRM_DIFF
+                )
+                val arrowsVisibleNow = changedVsClean >= 1
+                if (!arrowsVisibleNow) {
+                    // Arrows haven't reached VirtualDisplay yet — keep waiting!
+                    prevFrameHadArrows = false
+                    stabilityProbe.reset()
+                } else if (!prevFrameHadArrows) {
+                    // First frame showing arrows -> record as probe baseline and verify 1 more frame.
+                    stabilityProbe.setBaseline(rawBitmap)
+                    prevFrameHadArrows = true
+                } else if (!stabilityProbe.hasSignificantChange(rawBitmap)) {
+                    // Arrows are visible AND stable across 2 consecutive frames -> lock baseline!
+                    visibleArrowDiffGate.setBaseline(rawBitmap)
+                    arrowsBaselineReady = true
+                    return true
+                } else {
+                    // Still compositing / animating -> update probe and check next frame.
+                    stabilityProbe.setBaseline(rawBitmap)
+                }
+            } finally {
+                rawCrops.recycleAll()
+            }
+
+            delay(ARROW_COMPOSITE_POLL_MS)
+        }
+
+        // Fallback at timeout: lock current frame so watcher is never stuck uninitialized.
+        captureBoardRawNoHide(calibration, includeClock = false)?.let { fallback ->
+            try {
+                fallback.boardBitmap?.let {
+                    visibleArrowDiffGate.setBaseline(it)
+                    arrowsBaselineReady = true
+                }
+            } finally {
+                fallback.recycleAll()
+            }
+        }
+        return arrowsBaselineReady
+    }
+
+    /**
      * Watches raw 8x8 ROI frames WITHOUT hiding arrows while board is static (zero flicker).
      * When strict 8x8 ROI pixel diff signals a possible change, confirms via clean 2-frame
-     * FEN stability ([StickyArrowStateMachine]) before clearing arrows — so 1-frame flickers,
-     * finger taps, or half-animated slides NEVER erase sticky arrows prematurely.
+     * FEN stability ([StickyArrowStateMachine]) or persistent >=2-square clean-pixel diff
+     * before clearing arrows.
      *
      * Returns `true` if arrows were cleared because a valid new board position was confirmed.
      */
@@ -528,15 +611,9 @@ class ScreenCaptureService : Service() {
         playerSide: PlayerSide,
         isMode1: Boolean
     ): Boolean {
-        val now = SystemClock.elapsedRealtime()
-        val elapsedSinceShown = now - arrowsShownAtMs
         if (!arrowsBaselineReady) {
-            val freshFrameReady = captureManager.frameSequence >= arrowsShownFrameSeq + 2L
-            if (elapsedSinceShown < ARROW_RENDER_SETTLE_MS ||
-                (!freshFrameReady && elapsedSinceShown < ARROW_BASELINE_MAX_WAIT_MS)
-            ) {
-                return false
-            }
+            waitUntilArrowsCompositedAndLockBaseline(calibration)
+            return false
         }
 
         val rawCrops = captureBoardRawNoHide(calibration, includeClock = false) ?: return false
@@ -547,13 +624,7 @@ class ScreenCaptureService : Service() {
         }
 
         val pixelChanged = try {
-            if (!arrowsBaselineReady) {
-                visibleArrowDiffGate.setBaseline(rawBitmap)
-                arrowsBaselineReady = true
-                false
-            } else {
-                visibleArrowDiffGate.hasSignificantChange(rawBitmap)
-            }
+            visibleArrowDiffGate.hasSignificantChange(rawBitmap)
         } finally {
             rawCrops.recycleAll()
         }
@@ -564,12 +635,14 @@ class ScreenCaptureService : Service() {
 
         // Strict 8x8 ROI detected pixel activity — hide arrows ONCE and hold them hidden across
         // confirmation samples (NEVER toggle hide->show->hide->show between frames!).
-        // When a valid DIFFERENT board FEN is confirmed across >= 2 consecutive clean frames:
+        // Supports BOTH normal moves (P0 -> P1 -> P1) AND fast Bullet premoves (P0 -> P1 -> P2):
         //   1. Clear `latestResult` BEFORE releasing `arrowsTemporarilyHidden = false` (ZERO blink!)
-        //   2. Sync Mode 1's `boardStateTracker` immediately so old arrows NEVER reappear after a move.
+        //   2. Sync Mode 1's `boardStateTracker` immediately so old arrows NEVER reappear after a move,
+        //      and if opponent already premoved (BOTH_MOVED), trigger instant re-analysis of P2!
         var confirmedCleared = false
         var lastConfirmedMatrix: Array<Array<PieceType>>? = null
         var sawPendingDifferent = false
+        var cleanPixelMoveStreak = 0
 
         captureMutex.withLock {
             ArcMoveStateHolder.setArrowsTemporarilyHidden(true)
@@ -577,7 +650,9 @@ class ScreenCaptureService : Service() {
                 // Give Main thread + SurfaceFlinger enough VSync time to composite an arrow-free frame.
                 delay(ANTI_OCCLUSION_POST_HIDE_SETTLE_MS)
 
-                for (checkIdx in 0 until STICKY_CONFIRM_MAX_SAMPLES) {
+                var checkIdx = 0
+                var maxSamples = STICKY_CONFIRM_MAX_SAMPLES
+                while (checkIdx < maxSamples) {
                     if (checkIdx > 0) {
                         delay(STABILIZING_RETRY_INTERVAL_MS)
                     }
@@ -590,15 +665,25 @@ class ScreenCaptureService : Service() {
                         clockRect = null,
                         calibrationScreenWidth = calibration.screenWidth,
                         calibrationScreenHeight = calibration.screenHeight
-                    ) ?: continue
+                    )
+                    if (cleanCrops == null) {
+                        checkIdx++
+                        continue
+                    }
                     val cleanBitmap = cleanCrops.boardBitmap
                     if (cleanBitmap == null) {
                         cleanCrops.recycleAll()
+                        checkIdx++
                         continue
                     }
 
                     var currentMatrix: Array<Array<PieceType>>? = null
+                    var changedSquaresVsCleanP0 = 0
                     val observedFen = try {
+                        changedSquaresVsCleanP0 = displayedCleanSnapshotGate.countChangedSquaresFromBaseline(
+                            cleanBitmap,
+                            CLEAN_MOVE_SQUARE_DIFF_THRESHOLD
+                        )
                         val matrix = pieceClassifier.classifyBoard(cleanBitmap, playerSide)
                         currentMatrix = matrix
                         val probe = BoardStateTracker(requiredStableFrames = 1)
@@ -612,78 +697,123 @@ class ScreenCaptureService : Service() {
                         cleanCrops.recycleAll()
                     }
 
-                    when (stickyArrows.onObservedFen(observedFen)) {
-                        is StickyArrowDecision.ClearForConfirmedChange -> {
-                            Log.d(TAG, "Confirmed stable >=2-frame FEN change; clearing Sticky Arrows without flicker.")
+                    // Track persistent >=2-square clean-pixel board change against clean P0 snapshot
+                    // (guarantees arrows clear permanently in 1-minute Bullet even if check glow,
+                    // promotion picker, or fast premove animation causes observedFen == null).
+                    if (changedSquaresVsCleanP0 >= MIN_CLEAN_MOVE_CHANGED_SQUARES) {
+                        cleanPixelMoveStreak++
+                    } else {
+                        cleanPixelMoveStreak = 0
+                    }
+
+                    val decision = stickyArrows.onObservedFen(observedFen)
+                    val clearedByCleanPixels = decision is StickyArrowDecision.KeepSticky &&
+                        cleanPixelMoveStreak >= 2
+
+                    when {
+                        decision is StickyArrowDecision.ClearForConfirmedChange || clearedByCleanPixels -> {
+                            Log.d(
+                                TAG,
+                                "Clearing Sticky Arrows (fenConfirmed=${decision is StickyArrowDecision.ClearForConfirmedChange}, cleanSquares=$changedSquaresVsCleanP0)."
+                            )
+                            stickyArrows.forceReset()
                             arrowsBaselineReady = false
                             visibleArrowDiffGate.reset()
                             cleanBoardDiffGate.reset()
-                            // Clear latestResult BEFORE finally restores arrowsTemporarilyHidden=false!
-                            ArcMoveStateHolder.setLatestResult(null)
-                            if (!isMode1) {
-                                ArcMoveStateHolder.setOverlayStatus(OverlayStatus.READY)
+                            displayedCleanSnapshotGate.reset()
+                            // Clear latestResult synchronously on Main thread BEFORE finally releases
+                            // arrowsTemporarilyHidden=false so ArrowOverlayView detaches with ZERO 1-frame flash.
+                            withContext(Dispatchers.Main.immediate) {
+                                ArcMoveStateHolder.setLatestResult(null)
+                                if (!isMode1) {
+                                    ArcMoveStateHolder.setOverlayStatus(OverlayStatus.READY)
+                                }
                             }
-                            lastConfirmedMatrix = currentMatrix
+                            if (observedFen != null) {
+                                lastConfirmedMatrix = currentMatrix
+                            }
                             confirmedCleared = true
                             break
                         }
 
-                        is StickyArrowDecision.KeepSticky -> {
-                            // Fast exit on false alarm (board identical to displayed FEN); otherwise
-                            // stay hidden through remaining samples so a sliding move never blinks.
+                        decision is StickyArrowDecision.KeepSticky -> {
+                            // Fast exit on false alarm (board identical to displayed FEN and <2 clean squares changed);
+                            // otherwise stay hidden through remaining samples so a move NEVER flashes old arrows back!
                             val displayedPlacement = FenSanityValidator.extractBoardPlacement(
                                 stickyArrows.activeResult?.fen
                             )
                             val observedPlacement = FenSanityValidator.extractBoardPlacement(observedFen)
                             if (observedPlacement != null &&
                                 observedPlacement == displayedPlacement &&
+                                changedSquaresVsCleanP0 < MIN_CLEAN_MOVE_CHANGED_SQUARES &&
                                 !sawPendingDifferent
                             ) {
                                 break
                             }
                             sawPendingDifferent = true
+                            if (checkIdx == maxSamples - 1 && maxSamples < STICKY_CONFIRM_DRAG_EXTENDED_SAMPLES) {
+                                maxSamples = STICKY_CONFIRM_DRAG_EXTENDED_SAMPLES
+                            }
                         }
 
-                        is StickyArrowDecision.NoArrowsActive -> {
+                        decision is StickyArrowDecision.NoArrowsActive -> {
                             confirmedCleared = true
                             break
                         }
                     }
+                    checkIdx++
                 }
             } catch (ce: CancellationException) {
                 throw ce
             } finally {
-                ArcMoveStateHolder.setArrowsTemporarilyHidden(false)
+                withContext(Dispatchers.Main.immediate) {
+                    ArcMoveStateHolder.setArrowsTemporarilyHidden(false)
+                }
             }
         }
 
         if (confirmedCleared) {
             if (isMode1 && lastConfirmedMatrix != null) {
                 val syncedMatrix = lastConfirmedMatrix!!
+                val opponentSide = if (playerSide == PlayerSide.WHITE) PlayerSide.BLACK else PlayerSide.WHITE
+                val hadPrevBoard = boardStateTracker.currentFen != null
+                lastAnalyzedFen = null
+
+                if (!hadPrevBoard) {
+                    // Tracker had no prior board -> player just moved from displayed arrows, so lock to opponent's turn.
+                    boardStateTracker.syncToBoard(syncedMatrix, opponentSide)
+                    ArcMoveStateHolder.setOverlayStatus(OverlayStatus.READY)
+                    return false
+                }
+
                 boardStateTracker.onFrame(syncedMatrix)
                 val synced = boardStateTracker.onFrame(syncedMatrix)
-                if (synced is BoardUpdateResult.Updated && synced.activeColor != playerSide) {
-                    lastAnalyzedFen = null
-                    ArcMoveStateHolder.setOverlayStatus(OverlayStatus.READY)
+                return when {
+                    synced is BoardUpdateResult.Updated && synced.activeColor == playerSide -> {
+                        // Genuine 2-ply opponent premove (both White & Black origins emptied) -> re-analyze P2!
+                        true
+                    }
+                    synced is BoardUpdateResult.Updated -> {
+                        ArcMoveStateHolder.setOverlayStatus(OverlayStatus.READY)
+                        false
+                    }
+                    else -> {
+                        // Minor piece-count noise on post-move frame: NEVER reset turn back to playerSide!
+                        // Lock tracker to opponentSide so Mode 1 waits quietly for opponent's move.
+                        boardStateTracker.syncToBoard(syncedMatrix, opponentSide)
+                        ArcMoveStateHolder.setOverlayStatus(OverlayStatus.READY)
+                        false
+                    }
                 }
             }
-            return true
+            return false
         }
 
-        // Board confirmed unchanged -> wait for restored arrows to settle and re-anchor diff baseline.
-        val seqAfterRestore = captureManager.frameSequence
-        waitForNextFrameAfter(
-            previousSeq = seqAfterRestore,
-            minWaitMs = ARROW_RENDER_SETTLE_MS,
-            maxWaitMs = ARROW_BASELINE_MAX_WAIT_MS
-        )
-        captureBoardRawNoHide(calibration, includeClock = false)?.let { reanchor ->
-            try {
-                reanchor.boardBitmap?.let { visibleArrowDiffGate.setBaseline(it) }
-            } finally {
-                reanchor.recycleAll()
-            }
-        }
+        // Board appeared unchanged (e.g., user tapped a pawn to select it before tapping destination).
+        // Wait until restored arrows are genuinely composited AND stable across 2 raw frames before
+        // re-locking visibleArrowDiffGate (prevents blink loops!).
+        arrowsBaselineReady = false
+        waitUntilArrowsCompositedAndLockBaseline(calibration)
 
         return false
     }
@@ -789,7 +919,7 @@ class ScreenCaptureService : Service() {
                 lastStepWasStabilizing = false
                 consecutiveRejectedFrames = 0
                 if (updateResult.activeColor == effectiveSide && updateResult.fen != lastAnalyzedFen) {
-                    analyzeAndPublishMode1WithRetry(updateResult.fen, calibration, effectiveSide)
+                    return analyzeAndPublishMode1WithRetry(updateResult.fen, calibration, effectiveSide)
                 } else if (ArcMoveStateHolder.currentState.overlayStatus != OverlayStatus.READY) {
                     ArcMoveStateHolder.setOverlayStatus(OverlayStatus.READY)
                 }
@@ -800,7 +930,7 @@ class ScreenCaptureService : Service() {
                 lastStepWasStabilizing = false
                 consecutiveRejectedFrames = 0
                 if (updateResult.activeColor == effectiveSide) {
-                    analyzeAndPublishMode1WithRetry(updateResult.fen, calibration, effectiveSide)
+                    return analyzeAndPublishMode1WithRetry(updateResult.fen, calibration, effectiveSide)
                 } else {
                     lastAnalyzedFen = null
                     arrowsBaselineReady = false
@@ -814,14 +944,82 @@ class ScreenCaptureService : Service() {
     }
 
     /**
+     * Pre-publish freshness check (critical for 1-minute Bullet & premoves):
+     * Captures the live arrow-free board right after Stockfish returns and verifies that the
+     * player (or an opponent premove) did NOT already alter the board while Stockfish was searching.
+     */
+    private suspend fun isBoardStillMatchingAnalyzedFen(
+        analyzedFen: String,
+        calibration: BoardCalibration,
+        playerSide: PlayerSide
+    ): Boolean {
+        val seqBefore = captureManager.frameSequence
+        captureManager.requestFreshFrame()
+        waitForFreshCaptureFrame(seqBefore, PRE_PUBLISH_FRESH_FRAME_MAX_WAIT_MS)
+
+        val liveCrops = captureBoardRawNoHide(calibration, includeClock = false) ?: return true
+        val liveBitmap = liveCrops.boardBitmap
+        if (liveBitmap == null) {
+            liveCrops.recycleAll()
+            return true
+        }
+        return try {
+            // Fast path: if the 8x8 pixels didn't change at all during Stockfish search, board is 100% fresh.
+            if (!prePublishDiffGate.hasSignificantChange(liveBitmap)) {
+                true
+            } else {
+                // Pixels changed during Stockfish search -> classify live board to verify move/premove.
+                val matrix = pieceClassifier.classifyBoard(liveBitmap, playerSide)
+                val probe = BoardStateTracker(requiredStableFrames = 1)
+                probe.setDefaultActiveColorIfEmpty(playerSide)
+                val liveFen = when (val r = probe.onFrame(matrix)) {
+                    is BoardUpdateResult.Updated -> r.fen
+                    is BoardUpdateResult.Unchanged -> r.fen
+                    else -> null
+                }
+                if (liveFen == null) {
+                    // Board is mid-move / mid-animation right now -> do NOT flash stale arrows!
+                    false
+                } else {
+                    !StickyArrowStateMachine.isAnalysisStaleForLiveBoard(analyzedFen, liveFen)
+                }
+            }
+        } finally {
+            liveCrops.recycleAll()
+        }
+    }
+
+    /**
+     * Locks both [prePublishDiffGate] and [displayedCleanSnapshotGate] on the current arrow-free
+     * board immediately before starting Stockfish.
+     */
+    private suspend fun anchorPrePublishBoardSnapshot(calibration: BoardCalibration) {
+        prePublishDiffGate.reset()
+        displayedCleanSnapshotGate.reset()
+        captureBoardRawNoHide(calibration, includeClock = false)?.let { snap ->
+            try {
+                snap.boardBitmap?.let { bmp ->
+                    prePublishDiffGate.setBaseline(bmp)
+                    displayedCleanSnapshotGate.setBaseline(bmp)
+                }
+            } finally {
+                snap.recycleAll()
+            }
+        }
+    }
+
+    /**
      * Validates FEN sanity and runs Stockfish with up to 2 automatic retries (300ms delay)
      * if Stockfish returns `bestmove (none)` or if the captured frame was mid-animation.
+     *
+     * Returns `true` if the board changed mid-search (stale result discarded -> caller should
+     * immediately force-classify the fresh board on the next tick).
      */
     private suspend fun analyzeAndPublishMode1WithRetry(
         initialFen: String,
         calibration: BoardCalibration,
         playerSide: PlayerSide
-    ) {
+    ): Boolean {
         var candidateFen = initialFen
         for (retry in 0..MAX_SMART_SCAN_RETRIES) {
             if (retry > 0) {
@@ -836,6 +1034,7 @@ class ScreenCaptureService : Service() {
                 continue
             }
 
+            anchorPrePublishBoardSnapshot(calibration)
             ArcMoveStateHolder.setOverlayStatus(OverlayStatus.ANALYZING)
             val moveTimeMs = ArcMoveStateHolder.currentState.speedPreset.moveTimeMs
             val analysis = stockfishEngine.analyzeFen(candidateFen, moveTimeMs)
@@ -845,13 +1044,26 @@ class ScreenCaptureService : Service() {
                 liveState.isAnalysisEnabled &&
                 liveState.activeMode == AssistMode.EVERY_TURN
             ) {
+                // Pre-publish Bullet/premove guard: discard stale arrows if board already changed!
+                if (!isBoardStillMatchingAnalyzedFen(candidateFen, calibration, playerSide)) {
+                    Log.d(TAG, "Discarded stale Mode 1 arrows: board already changed during Stockfish search.")
+                    lastAnalyzedFen = null
+                    arrowsBaselineReady = false
+                    cleanBoardDiffGate.reset()
+                    stickyArrows.forceReset()
+                    ArcMoveStateHolder.setLatestResult(null)
+                    ArcMoveStateHolder.setOverlayStatus(OverlayStatus.SCANNING)
+                    return true
+                }
+
                 lastAnalyzedFen = candidateFen
                 arrowsBaselineReady = false
                 arrowsShownAtMs = SystemClock.elapsedRealtime()
                 arrowsShownFrameSeq = captureManager.frameSequence
                 stickyArrows.onArrowsDisplayed(analysis)
                 ArcMoveStateHolder.setLatestResult(analysis)
-                return
+                captureManager.requestFreshFrame()
+                return false
             }
         }
 
@@ -861,6 +1073,7 @@ class ScreenCaptureService : Service() {
         stickyArrows.forceReset()
         ArcMoveStateHolder.setLatestResult(null)
         ArcMoveStateHolder.setOverlayStatus(OverlayStatus.BOARD_UNREADABLE)
+        return false
     }
 
     private suspend fun runMode2ClockCheck(
@@ -1038,12 +1251,25 @@ class ScreenCaptureService : Service() {
                     is FenValidationResult.Valid -> Unit
                 }
 
+                anchorPrePublishBoardSnapshot(activeCal)
                 ArcMoveStateHolder.setOverlayStatus(OverlayStatus.ANALYZING)
                 val moveTimeMs = ArcMoveStateHolder.currentState.speedPreset.moveTimeMs
                 val analysis = stockfishEngine.analyzeFen(fenToAnalyze, moveTimeMs)
                 if (analysis.candidates.isEmpty()) {
                     lastRejectReason = stockfishEngine.lastError.value ?: getString(R.string.toast_scan_no_moves)
                     continue
+                }
+
+                // Pre-publish Bullet/premove guard: if player moved or opponent premoved while
+                // Stockfish was searching, NEVER publish stale arrows onto the new board!
+                if (!isBoardStillMatchingAnalyzedFen(fenToAnalyze, activeCal, effectiveSide)) {
+                    Log.d(TAG, "Discarded stale Mode 2 arrows: board changed during Stockfish search.")
+                    if (retryAttempt < MAX_SMART_SCAN_RETRIES) {
+                        // Re-scan fresh board automatically if opponent premoved mid-search.
+                        continue
+                    }
+                    ArcMoveStateHolder.setOverlayStatus(OverlayStatus.READY)
+                    return
                 }
 
                 // Publish Sticky Arrows!
@@ -1055,22 +1281,8 @@ class ScreenCaptureService : Service() {
                 ArcMoveStateHolder.setAnalysisEnabled(true)
                 ArcMoveStateHolder.setLatestResult(analysis)
 
-                // Wait until arrows are composited (>= 2 fresh decoded frames) before locking ROI baseline.
-                waitForNextFrameAfter(
-                    previousSeq = seqBeforeArrows + 1L,
-                    minWaitMs = ARROW_RENDER_SETTLE_MS,
-                    maxWaitMs = ARROW_BASELINE_MAX_WAIT_MS
-                )
-                captureBoardRawNoHide(activeCal, includeClock = false)?.let { baseline ->
-                    try {
-                        baseline.boardBitmap?.let {
-                            visibleArrowDiffGate.setBaseline(it)
-                            arrowsBaselineReady = true
-                        }
-                    } finally {
-                        baseline.recycleAll()
-                    }
-                }
+                // Wait until arrows have genuinely composited onto VirtualDisplay before locking ROI baseline.
+                waitUntilArrowsCompositedAndLockBaseline(activeCal)
                 arrowsShownAtMs = SystemClock.elapsedRealtime()
                 return
             }
@@ -1596,19 +1808,25 @@ class ScreenCaptureService : Service() {
         private const val POST_POPUP_CLOSE_SETTLE_MS = 300L
         private const val POST_PERMISSION_DIALOG_DELAY_MS = 750L
         private const val FIRST_FRAME_WAIT_MAX_MS = 600L
-        private const val ARROW_RENDER_SETTLE_MS = 260L
-        private const val ARROW_BASELINE_MAX_WAIT_MS = 580L
-        private const val ANTI_OCCLUSION_POST_HIDE_SETTLE_MS = 65L
+        private const val ARROW_COMPOSITE_INITIAL_WAIT_MS = 85L
+        private const val ARROW_COMPOSITE_POLL_MS = 45L
+        private const val ARROW_VISIBLE_CONFIRM_DIFF = 10.0f
+        private const val ARROW_BASELINE_MAX_WAIT_MS = 450L
+        private const val PRE_PUBLISH_FRESH_FRAME_MAX_WAIT_MS = 70L
+        private const val CLEAN_MOVE_SQUARE_DIFF_THRESHOLD = 16.0f
+        private const val MIN_CLEAN_MOVE_CHANGED_SQUARES = 2
+        private const val ANTI_OCCLUSION_POST_HIDE_SETTLE_MS = 110L
         private const val ANTI_OCCLUSION_EXTRA_MAX_MS = 180L
-        private const val ARROW_WATCH_INTERVAL_MS = 100L
-        private const val STABILIZING_RETRY_INTERVAL_MS = 110L
-        private const val MODE1_INTERVAL_MS = 120L
+        private const val ARROW_WATCH_INTERVAL_MS = 75L
+        private const val STABILIZING_RETRY_INTERVAL_MS = 95L
+        private const val MODE1_INTERVAL_MS = 100L
         private const val MODE2_CLOCK_OCR_INTERVAL_MS = 1000L
-        private const val MODE2_LOOP_TICK_MS = 280L
+        private const val MODE2_LOOP_TICK_MS = 250L
         private const val MODE2_AUTO_TRIGGER_COOLDOWN_MS = 7000L
         private const val MAX_SMART_SCAN_RETRIES = 2
-        private const val SMART_RETRY_DELAY_MS = 300L
+        private const val SMART_RETRY_DELAY_MS = 250L
         private const val STICKY_CONFIRM_MAX_SAMPLES = 4
+        private const val STICKY_CONFIRM_DRAG_EXTENDED_SAMPLES = 6
         private const val AUTO_CALIBRATE_MAX_ATTEMPTS = 3
         private const val AUTO_CALIBRATE_RETRY_DELAY_MS = 300L
         private const val AUTO_RELOCATE_REJECT_THRESHOLD = 3

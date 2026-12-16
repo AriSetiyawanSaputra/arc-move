@@ -64,13 +64,13 @@ Aturan kerja wajib:
 ## Sub-Fase 2C: Production Hardening & APK Release v2.0.0
 
 ### 2C.1 Konfigurasi Release & Keamanan
-- [ ] Naikkan `versionCode = 2` dan `versionName = "2.0.0"` di `app/build.gradle.kts`.
-- [ ] Aktifkan `isMinifyEnabled = true` & `isShrinkResources = true` pada `buildTypes.release`.
-- [ ] Susun `proguard-rules.pro` (keep JNI/native `libstockfish.so`, ONNX/ML Kit, DTO JSON; obfuscate logika lisensi & Ed25519).
-- [ ] Pastikan tidak ada log sensitif (token/key/device_hash) tercetak pada build `release`.
-- [ ] Konfigurasi signing release keystore lokal (kredensial keystore disimpan di `local.properties` / luar Git).
+- [x] Naikkan `versionCode = 2` dan `versionName = "2.0.0"` di `app/build.gradle.kts`.
+- [x] Aktifkan `isMinifyEnabled = true` & `isShrinkResources = true` pada `buildTypes.release`.
+- [x] Susun `proguard-rules.pro` (keep JNI/native `libstockfish.so`, ONNX/ML Kit, OkHttp/Coroutines; obfuscate & repackage penuh logika lisensi, Ed25519, dan `SecurePrefsManager`).
+- [x] Pastikan tidak ada log sensitif (token/key/device_hash) tercetak pada build `release` (serta strip `Log.v/d/i` via R8 dan `allowBackup="false"`).
+- [x] Konfigurasi signing release keystore lokal (kredensial keystore disimpan di `local.properties` / luar Git, dilindungi `.gitignore`).
 
 ### 2C.2 Gate Verifikasi & Release Tag
-- [ ] Terminal gate lulus: `.\gradlew.bat testDebugUnitTest assembleRelease`.
+- [x] Terminal gate lulus: `.\gradlew.bat testDebugUnitTest lintDebug assembleRelease`.
 - [ ] Pasang dan uji APK Release (`app-release.apk`) di HP fisik: aktivasi key, Mode Pesawat, Mode 1 & Mode 2 di Chess.com Firefox berjalan identik tanpa crash ProGuard.
 - [ ] **Git Commit & Tag:** `git commit -m "chore(phase-2c): konfigurasi release r8 proguard dan kesiapan produksi v2.0.0"` lalu `git tag v2.0.0`.
