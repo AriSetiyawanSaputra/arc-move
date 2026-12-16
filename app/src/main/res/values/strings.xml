@@ -114,17 +114,24 @@
 
     <!-- Status & Toast Messages -->
     <string name="status_ready">Siap</string>
-    <string name="toast_calibrate_first">Jalankan \"Kalibrasi Ulang (Auto)\" saat papan Chess.com terlihat penuh di Firefox.</string>
-    <string name="toast_autocalibrate_success">Auto-kalibrasi berhasil (%1$dpx). Tekan Pelajari Papan Awal di posisi start.</string>
-    <string name="toast_autocalibrate_and_learned">Auto-kalibrasi &amp; 12 template bidak papan awal berhasil dipelajari!</string>
-    <string name="toast_autocalibrate_failed">Papan tidak terdeteksi. Pastikan papan Chess.com terlihat penuh di Firefox dan tidak terpotong.</string>
+    <string name="status_need_starting_board">Butuh Papan Awal</string>
+    <string name="popup_setup_hint_both">Setup 1×: Buka posisi awal game di Firefox, lalu aktifkan Analisis — papan &amp; 12 bidak otomatis terdeteksi.</string>
+    <string name="popup_setup_hint_need_templates">Setup 1×: Buka posisi awal game di Firefox lalu ketuk \"Papan Awal\" agar bidak dikenali.</string>
+    <string name="popup_setup_hint_need_calibration">Papan belum terdeteksi — ketuk \"Kalibrasi Ulang\" saat papan penuh di layar.</string>
+    <string name="toast_calibrate_first">Jalankan \"Kalibrasi Ulang\" saat papan Chess.com terlihat penuh di Firefox.</string>
+    <string name="toast_autocalibrate_success">Auto-kalibrasi berhasil (%1$dpx). Tekan Papan Awal di posisi start.</string>
+    <string name="toast_autocalibrate_recalibrated_ready">Kalibrasi papan diperbarui (%1$dpx). Siap memindai!</string>
+    <string name="toast_autocalibrate_need_start_board">Papan ditemukan! Untuk pemakaian pertama, buka posisi awal game lalu ketuk \"Papan Awal\".</string>
+    <string name="toast_autocalibrate_and_learned">Papan &amp; 12 bidak otomatis dipelajari! Menganalisis langkah…</string>
+    <string name="toast_autocalibrate_failed">Papan tidak terdeteksi. Pastikan papan Chess.com terlihat penuh di Firefox dan tidak tertutup.</string>
     <string name="toast_flag_secure_blocked">Layar game diblokir FLAG_SECURE (hitam). Buka Chess.com melalui browser Firefox Android.</string>
     <string name="toast_projection_stopped">Izin rekam layar terputus oleh sistem. Ketuk gelembung untuk memulai ulang.</string>
     <string name="toast_demo_arrows_sent">3 panah rekomendasi (termasuk langkah kuda) dikirim ke overlay.</string>
     <string name="toast_capture_permission_denied">Izin Screen Capture dibatalkan.</string>
     <string name="toast_capture_not_running">Layanan tangkap layar belum aktif.</string>
-    <string name="toast_learn_board_needed">Tekan \"Pelajari Papan Awal\" saat papan berada di posisi awal permainan.</string>
-    <string name="toast_learn_board_failed">Gagal mempelajari papan awal. Pastikan papan Chess.com terlihat penuh di Firefox.</string>
+    <string name="toast_learn_board_needed">Buka posisi awal game di Firefox lalu ketuk \"Papan Awal\" (hanya perlu 1×).</string>
+    <string name="toast_learn_board_need_start_pos">Untuk pemakaian pertama, buka posisi awal game (32 bidak lengkap) lalu ketuk \"Papan Awal\".</string>
+    <string name="toast_learn_board_failed">Gagal mempelajari papan awal. Pastikan posisi awal game penuh terlihat di Firefox.</string>
     <string name="toast_scan_invalid_board">Papan tidak terbaca — ketuk ulang saat papan stabil.</string>
     <string name="toast_scan_no_moves">Stockfish tidak menemukan langkah legal pada posisi ini.</string>
 

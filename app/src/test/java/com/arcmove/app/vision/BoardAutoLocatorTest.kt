@@ -281,4 +281,45 @@ class BoardAutoLocatorTest {
             BoardAutoLocator.detectStartingOrientation(makeFeatures(whiteAtBottom = false), 0.08f)
         )
     }
+
+    @Test
+    fun `autoLocateBoard tolerates floating bubble overlapping right edge and tall pieces`() {
+        val frame = buildSyntheticPhoneFrame(
+            boardLeftFull = 0,
+            boardTopFull = 440,
+            boardSizeFull = 1080,
+            lightSqArgb = 0xFFEEEED2.toInt(),
+            darkSqArgb = 0xFF769656.toInt(),
+            firefoxTopBarFull = 160
+        )
+
+        // Overlay a realistic 56dp Floating Bubble (~168px full -> 42px at scale=4) right over
+        // the right edge of the board (covering parts of column h around ranks 3..5) plus a
+        // wide piece base/crown on ranks 0 & 7.
+        val bubbleArgb = 0xFF0F172A.toInt()
+        val bubbleLuma = rgbToLuma(bubbleArgb)
+        val dsW = frame.width
+        val bx0 = (dsW - 44).coerceAtLeast(0)
+        val bx1 = (dsW - 2).coerceAtLeast(bx0)
+        val by0 = (440 + 300) / 4
+        val by1 = by0 + 46
+        for (y in by0 until by1.coerceAtMost(frame.height)) {
+            val rowOff = y * dsW
+            for (x in bx0 until bx1) {
+                frame.rgb!![rowOff + x] = bubbleArgb
+                frame.luma[rowOff + x] = bubbleLuma
+            }
+        }
+
+        val located = BoardAutoLocator.autoLocateBoard(frame)
+        assertNotNull("Expected board to be located despite floating bubble edge overlap", located)
+        assertTrue(
+            "Expected top near 440 (±12px), got ${located!!.top}",
+            abs(located.top - 440) <= 12
+        )
+        assertTrue(
+            "Expected size near 1080 (±24px), got ${located.size}",
+            abs(located.size - 1080) <= 24
+        )
+    }
 }

@@ -55,7 +55,7 @@ object PieceFeatureEngine {
     private const val GRAD_SMOOTH_WEIGHT = 0.60f
     private const val GRAD_SHARP_WEIGHT = 0.40f
     private const val DEFAULT_EMPTY_EDGE_CUTOFF = 0.040f
-    private const val DEFAULT_COLOR_LUMA_CUTOFF = 0.50f
+    private const val MIN_ORIENTATION_LUMA_GAP = 0.10f
     private const val MIN_KING_CONFIDENCE = 0.38f
 
     data class SquareFeatures(
@@ -247,15 +247,17 @@ object PieceFeatureEngine {
         }
 
         // Theme-calibrated midpoint between White piece core brightness and Black piece core brightness.
+        // On a properly oriented White-at-bottom starting board, White pieces (rows 6-7) MUST be
+        // distinctly brighter than Black pieces (rows 0-1). Rejecting inverted orientation here
+        // ensures auto-flip to PlayerSide.BLACK works reliably when the user plays Black!
         whiteCenterLumas.sort()
         blackCenterLumas.sort()
         val whiteMed = whiteCenterLumas[whiteCenterLumas.size / 2]
         val blackMed = blackCenterLumas[blackCenterLumas.size / 2]
-        val colorCutoff = if (whiteMed > blackMed) {
-            (whiteMed + blackMed) * 0.5f
-        } else {
-            DEFAULT_COLOR_LUMA_CUTOFF
+        if (whiteMed <= blackMed + MIN_ORIENTATION_LUMA_GAP) {
+            return null
         }
+        val colorCutoff = (whiteMed + blackMed) * 0.5f
 
         return CalibratedModel(
             templates = templates,

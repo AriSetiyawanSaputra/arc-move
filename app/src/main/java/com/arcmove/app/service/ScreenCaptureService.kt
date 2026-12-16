@@ -100,6 +100,7 @@ class ScreenCaptureService : Service() {
     private var hasShownBlackScreenHint = false
     private var consecutiveRejectedFrames = 0
     private var lastAutoRelocateAttemptMs = 0L
+    private var lastMode1AutoLearnAttemptMs = 0L
     private var lastMode2ClockTriggerMs = 0L
     private var lastToastMessage: String? = null
     private var lastToastAtMs: Long = 0L
@@ -383,6 +384,7 @@ class ScreenCaptureService : Service() {
         consecutiveRejectedFrames = 0
         lastStepWasStabilizing = false
         lastAutoRelocateAttemptMs = 0L
+        lastMode1AutoLearnAttemptMs = 0L
     }
 
     private fun startMonitoringLoop() {
@@ -830,12 +832,26 @@ class ScreenCaptureService : Service() {
         forceClassify: Boolean
     ): Boolean {
         if (!pieceClassifier.isReady) {
-            if (!hasShownTemplateHint) {
-                hasShownTemplateHint = true
-                ArcMoveStateHolder.setOverlayStatus(OverlayStatus.BOARD_UNREADABLE, "Pelajari Papan Awal dulu")
-                showToast(getString(R.string.toast_learn_board_needed))
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastMode1AutoLearnAttemptMs >= MODE1_AUTO_LEARN_COOLDOWN_MS) {
+                lastMode1AutoLearnAttemptMs = now
+                if (tryAutoLearnIfStartingBoard(calibration)) {
+                    hasShownTemplateHint = false
+                    ArcMoveStateHolder.setOverlayStatus(OverlayStatus.READY)
+                    showToast(getString(R.string.toast_autocalibrate_and_learned))
+                }
             }
-            return true
+            if (!pieceClassifier.isReady) {
+                if (!hasShownTemplateHint) {
+                    hasShownTemplateHint = true
+                    ArcMoveStateHolder.setOverlayStatus(
+                        OverlayStatus.BOARD_UNREADABLE,
+                        getString(R.string.status_need_starting_board)
+                    )
+                    showToast(getString(R.string.toast_learn_board_need_start_pos))
+                }
+                return true
+            }
         }
 
         val currentState = ArcMoveStateHolder.currentState
@@ -1141,20 +1157,40 @@ class ScreenCaptureService : Service() {
             ArcMoveStateHolder.setOverlayStatus(OverlayStatus.SCANNING)
 
             val state = ArcMoveStateHolder.currentState
-            val initialCal = state.calibration
+            val resolvedCal: BoardCalibration = state.calibration
                 ?: prefsManager.loadCalibration()?.also { ArcMoveStateHolder.setCalibration(it) }
-
-            if (initialCal == null) {
-                ArcMoveStateHolder.setOverlayStatus(OverlayStatus.READY)
-                showToast(getString(R.string.toast_calibrate_first))
-                return
-            }
-            var activeCal: BoardCalibration = initialCal
+                ?: run {
+                    // Zero-Setup 1-Tap: automatically locate the board (and auto-learn if on start position).
+                    val calibrated = performAutoCalibrationWithRetry(triggerScanAfterLearn = false)
+                    val locatedCal = ArcMoveStateHolder.currentState.calibration
+                    if (!calibrated || locatedCal == null) {
+                        return
+                    }
+                    locatedCal
+                }
+            var activeCal: BoardCalibration = resolvedCal
 
             if (!pieceClassifier.isReady) {
-                ArcMoveStateHolder.setOverlayStatus(OverlayStatus.BOARD_UNREADABLE, "Pelajari Papan Awal dulu")
-                showToast(getString(R.string.toast_learn_board_needed))
-                return
+                // Zero-Setup 1-Tap: if user is on the starting board, learn 12 pieces automatically.
+                val learnedOnCurrent = tryAutoLearnIfStartingBoard(activeCal)
+                if (!learnedOnCurrent) {
+                    // Self-heal once in case saved calibration shifted due to Firefox scrolling.
+                    val relocated = performAutoCalibrationWithRetry(triggerScanAfterLearn = false)
+                    if (relocated) {
+                        val updatedCal = ArcMoveStateHolder.currentState.calibration
+                        if (updatedCal != null) {
+                            activeCal = updatedCal
+                        }
+                    }
+                }
+                if (!pieceClassifier.isReady) {
+                    ArcMoveStateHolder.setOverlayStatus(
+                        OverlayStatus.BOARD_UNREADABLE,
+                        getString(R.string.status_need_starting_board)
+                    )
+                    showToast(getString(R.string.toast_learn_board_need_start_pos))
+                    return
+                }
             }
 
             waitForFirstFrame()
@@ -1297,16 +1333,30 @@ class ScreenCaptureService : Service() {
     }
 
     /**
-     * Hardened Auto-Calibration (up to 3 attempts, 300ms apart) specifically tuned for
+     * Hardened Auto-Calibration (up to 5 attempts, 320ms apart) specifically tuned for
      * Chess.com on Firefox Android (all web themes + top/bottom Firefox address bar offsets).
      * Strictly validates geometry (`0.92 <= w/h <= 1.08`, width >= 55% of screen width).
+     *
+     * Returns `true` if a valid board was located and saved.
      */
-    private suspend fun performAutoCalibrationWithRetry() {
+    private suspend fun performAutoCalibrationWithRetry(
+        triggerScanAfterLearn: Boolean = true
+    ): Boolean {
         isAutoCalibrating = true
+        var succeeded = false
+        var shouldTriggerImmediateScan = false
+        var immediateScanReason = "Auto-Setup"
+
         try {
             waitForFirstFrame()
 
             for (attempt in 1..AUTO_CALIBRATE_MAX_ATTEMPTS) {
+                if (attempt > 1) {
+                    val seqBefore = captureManager.frameSequence
+                    captureManager.requestFreshFrame()
+                    waitForFreshCaptureFrame(seqBefore, 140L)
+                }
+
                 val lumaFrame = captureMutex.withLock {
                     captureManager.captureDownscaledLumaFrame(downscaleFactor = 2)
                 }
@@ -1319,7 +1369,7 @@ class ScreenCaptureService : Service() {
                 if (BoardAutoLocator.isMostlyBlackFrame(lumaFrame)) {
                     ArcMoveStateHolder.setOverlayStatus(OverlayStatus.BOARD_UNREADABLE)
                     showToast(getString(R.string.toast_flag_secure_blocked))
-                    return
+                    return false
                 }
 
                 val located = BoardAutoLocator.autoLocateBoard(frame = lumaFrame)
@@ -1351,14 +1401,37 @@ class ScreenCaptureService : Service() {
 
                         // Automatically detect starting orientation and learn piece templates if starting board is visible.
                         val autoLearned = tryAutoLearnIfStartingBoard(newCal)
-                        ArcMoveStateHolder.setOverlayStatus(OverlayStatus.READY)
-                        val msg = if (autoLearned) {
-                            getString(R.string.toast_autocalibrate_and_learned)
-                        } else {
-                            getString(R.string.toast_autocalibrate_success, located.size)
+                        val currentState = ArcMoveStateHolder.currentState
+                        val isMode2Active = currentState.isAnalysisEnabled &&
+                            currentState.activeMode == AssistMode.ON_DEMAND_CLOCK
+
+                        when {
+                            autoLearned -> {
+                                ArcMoveStateHolder.setOverlayStatus(OverlayStatus.READY)
+                                showToast(getString(R.string.toast_autocalibrate_and_learned))
+                                if (triggerScanAfterLearn && isMode2Active) {
+                                    shouldTriggerImmediateScan = true
+                                    immediateScanReason = "Auto-Setup"
+                                }
+                            }
+                            pieceClassifier.isReady -> {
+                                ArcMoveStateHolder.setOverlayStatus(OverlayStatus.READY)
+                                showToast(getString(R.string.toast_autocalibrate_recalibrated_ready, located.size))
+                                if (triggerScanAfterLearn && isMode2Active) {
+                                    shouldTriggerImmediateScan = true
+                                    immediateScanReason = "Kalibrasi Ulang"
+                                }
+                            }
+                            else -> {
+                                ArcMoveStateHolder.setOverlayStatus(
+                                    OverlayStatus.BOARD_UNREADABLE,
+                                    getString(R.string.status_need_starting_board)
+                                )
+                                showToast(getString(R.string.toast_autocalibrate_need_start_board))
+                            }
                         }
-                        showToast(msg)
-                        return
+                        succeeded = true
+                        break
                     }
                 }
 
@@ -1368,11 +1441,18 @@ class ScreenCaptureService : Service() {
                 }
             }
 
-            ArcMoveStateHolder.setOverlayStatus(OverlayStatus.BOARD_UNREADABLE)
-            showToast(getString(R.string.toast_autocalibrate_failed))
+            if (!succeeded) {
+                ArcMoveStateHolder.setOverlayStatus(OverlayStatus.BOARD_UNREADABLE)
+                showToast(getString(R.string.toast_autocalibrate_failed))
+            }
         } finally {
             isAutoCalibrating = false
         }
+
+        if (succeeded && shouldTriggerImmediateScan) {
+            performOneShotScan(triggerReason = immediateScanReason)
+        }
+        return succeeded
     }
 
     private suspend fun tryAutoLearnIfStartingBoard(calibration: BoardCalibration): Boolean {
@@ -1414,11 +1494,10 @@ class ScreenCaptureService : Service() {
             ?: prefsManager.loadCalibration()?.also { ArcMoveStateHolder.setCalibration(it) }
 
         if (calibration == null) {
-            // Auto-calibrate first if user hasn't calibrated yet!
-            performAutoCalibrationWithRetry()
-            calibration = ArcMoveStateHolder.currentState.calibration
-            if (calibration == null) return
-            if (ArcMoveStateHolder.currentState.isTemplateCalibrated) return
+            // Auto-calibrate first if user hasn't calibrated yet (auto-learns & auto-scans if start board!).
+            val calibrated = performAutoCalibrationWithRetry(triggerScanAfterLearn = true)
+            if (!calibrated || ArcMoveStateHolder.currentState.isTemplateCalibrated) return
+            calibration = ArcMoveStateHolder.currentState.calibration ?: return
         }
 
         waitForFirstFrame()
@@ -1431,34 +1510,26 @@ class ScreenCaptureService : Service() {
             return
         }
 
-        val crops = captureBoardCleanly(calibration, includeClock = false)
-        val boardBitmap = crops?.boardBitmap
-        if (crops == null || boardBitmap == null) {
-            crops?.recycleAll()
-            showToast(getString(R.string.toast_learn_board_failed))
-            return
-        }
+        var calResult = attemptLearnStartingBoardOnCalibration(calibration, ArcMoveStateHolder.currentState.playerSide)
 
-        val calResult = try {
-            val primary = adaptiveClassifier.calibrateFromStartingBoard(boardBitmap, state.playerSide)
-            if (primary.success) {
-                primary
-            } else {
-                val flipped = if (state.playerSide == PlayerSide.WHITE) PlayerSide.BLACK else PlayerSide.WHITE
-                val secondary = adaptiveClassifier.calibrateFromStartingBoard(boardBitmap, flipped)
-                if (secondary.success) {
-                    prefsManager.savePlayerSide(flipped)
-                    ArcMoveStateHolder.setPlayerSide(flipped)
-                    secondary
-                } else {
-                    primary
-                }
+        // Self-healing fallback: if learning failed on saved calibration (e.g. Firefox scrolled),
+        // automatically re-locate the live board and retry learning immediately.
+        if (calResult == null || !calResult.success) {
+            ArcMoveStateHolder.setOverlayStatus(OverlayStatus.CALIBRATING)
+            val relocated = performAutoCalibrationWithRetry(triggerScanAfterLearn = true)
+            if (relocated && ArcMoveStateHolder.currentState.isTemplateCalibrated) {
+                return
             }
-        } finally {
-            crops.recycleAll()
+            val refreshedCal = ArcMoveStateHolder.currentState.calibration
+            if (relocated && refreshedCal != null) {
+                calResult = attemptLearnStartingBoardOnCalibration(
+                    refreshedCal,
+                    ArcMoveStateHolder.currentState.playerSide
+                )
+            }
         }
 
-        if (calResult.success) {
+        if (calResult != null && calResult.success) {
             boardStateTracker.resetToStartingPosition()
             cleanBoardDiffGate.reset()
             visibleArrowDiffGate.reset()
@@ -1470,9 +1541,48 @@ class ScreenCaptureService : Service() {
             ArcMoveStateHolder.setTemplateCalibrated(true)
             ArcMoveStateHolder.setOverlayStatus(OverlayStatus.READY)
             showToast(calResult.message)
+
+            val liveState = ArcMoveStateHolder.currentState
+            if (liveState.isAnalysisEnabled && liveState.activeMode == AssistMode.ON_DEMAND_CLOCK) {
+                performOneShotScan(triggerReason = "Papan Awal")
+            }
         } else {
-            ArcMoveStateHolder.setOverlayStatus(OverlayStatus.BOARD_UNREADABLE)
-            showToast(calResult.message)
+            ArcMoveStateHolder.setOverlayStatus(
+                OverlayStatus.BOARD_UNREADABLE,
+                getString(R.string.status_need_starting_board)
+            )
+            showToast(calResult?.message ?: getString(R.string.toast_learn_board_need_start_pos))
+        }
+    }
+
+    private suspend fun attemptLearnStartingBoardOnCalibration(
+        calibration: BoardCalibration,
+        preferredSide: PlayerSide
+    ): com.arcmove.app.vision.TemplateCalibrationResult? {
+        val crops = captureBoardCleanly(calibration, includeClock = false)
+        val boardBitmap = crops?.boardBitmap
+        if (crops == null || boardBitmap == null) {
+            crops?.recycleAll()
+            return null
+        }
+
+        return try {
+            val primary = adaptiveClassifier.calibrateFromStartingBoard(boardBitmap, preferredSide)
+            if (primary.success) {
+                primary
+            } else {
+                val flipped = if (preferredSide == PlayerSide.WHITE) PlayerSide.BLACK else PlayerSide.WHITE
+                val secondary = adaptiveClassifier.calibrateFromStartingBoard(boardBitmap, flipped)
+                if (secondary.success) {
+                    prefsManager.savePlayerSide(flipped)
+                    ArcMoveStateHolder.setPlayerSide(flipped)
+                    secondary
+                } else {
+                    primary
+                }
+            }
+        } finally {
+            crops.recycleAll()
         }
     }
 
@@ -1806,7 +1916,7 @@ class ScreenCaptureService : Service() {
 
         private const val POST_POPUP_CLOSE_DELAY_MS = 180L
         private const val POST_POPUP_CLOSE_SETTLE_MS = 300L
-        private const val POST_PERMISSION_DIALOG_DELAY_MS = 750L
+        private const val POST_PERMISSION_DIALOG_DELAY_MS = 950L
         private const val FIRST_FRAME_WAIT_MAX_MS = 600L
         private const val ARROW_COMPOSITE_INITIAL_WAIT_MS = 85L
         private const val ARROW_COMPOSITE_POLL_MS = 45L
@@ -1827,8 +1937,9 @@ class ScreenCaptureService : Service() {
         private const val SMART_RETRY_DELAY_MS = 250L
         private const val STICKY_CONFIRM_MAX_SAMPLES = 4
         private const val STICKY_CONFIRM_DRAG_EXTENDED_SAMPLES = 6
-        private const val AUTO_CALIBRATE_MAX_ATTEMPTS = 3
-        private const val AUTO_CALIBRATE_RETRY_DELAY_MS = 300L
+        private const val AUTO_CALIBRATE_MAX_ATTEMPTS = 5
+        private const val AUTO_CALIBRATE_RETRY_DELAY_MS = 320L
+        private const val MODE1_AUTO_LEARN_COOLDOWN_MS = 1500L
         private const val AUTO_RELOCATE_REJECT_THRESHOLD = 3
         private const val REJECT_IDLE_BACKOFF_THRESHOLD = 4
         private const val REJECT_BACKOFF_INTERVAL_MS = 700L

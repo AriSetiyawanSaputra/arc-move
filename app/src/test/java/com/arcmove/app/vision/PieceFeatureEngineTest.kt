@@ -2,6 +2,7 @@ package com.arcmove.app.vision
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -259,5 +260,24 @@ class PieceFeatureEngineTest {
         features[3][0] = PieceFeatureEngine.extractFeatures(emptyWithLabels) // empty a5 with rank digit
         val classified = PieceFeatureEngine.classifyBoardFeatures(features, model)
         assertEquals(PieceType.EMPTY, classified[3][0])
+    }
+
+    @Test
+    fun `rejects inverted black-at-bottom starting board so auto-orientation flips to BLACK`() {
+        val start = BoardStateTracker.startingBoard()
+        // Rotate starting board 180° as seen when playing Black at bottom, without flipping to White POV.
+        val inverted = Array(8) { r -> Array(8) { c -> start[7 - r][7 - c] } }
+        val invertedFeatures = renderBoardFeatures(inverted)
+
+        // Training with wrong orientation (dark pieces on bottom ranks 6..7) MUST return null
+        // so AdaptiveTemplateClassifier flips cleanly to PlayerSide.BLACK.
+        assertNull(PieceFeatureEngine.trainFromStartingBoard(invertedFeatures))
+
+        // Once rotated 180° to canonical White-at-bottom POV, training succeeds cleanly.
+        val corrected = Array(8) { r -> Array(8) { c -> invertedFeatures[7 - r][7 - c] } }
+        val model = PieceFeatureEngine.trainFromStartingBoard(corrected)
+        assertNotNull(model)
+        val classified = PieceFeatureEngine.classifyBoardFeatures(corrected, model!!)
+        assertEquals(64, PieceFeatureEngine.countStartingBoardMatches(classified))
     }
 }

@@ -278,6 +278,6 @@ class AdaptiveTemplateClassifier(context: Context) : PieceClassifier {
         // 8% inner margin at 32x32 preserves King's top cross & Queen's crown spikes while
         // discarding square border lines (coordinate corners are masked inside PieceFeatureEngine).
         private const val INNER_MARGIN_RATIO = 0.08f
-        private const val MIN_SELF_CHECK_MATCHES = 54
+        private const val MIN_SELF_CHECK_MATCHES = 50
     }
 }

@@ -230,6 +230,30 @@ class BubbleViewController(
                     R.string.btn_learn_starting_board
                 }
             )
+            popupBinding.btnLearnStartingBoard.setTextColor(
+                ContextCompat.getColor(
+                    themedContext,
+                    if (state.isTemplateCalibrated) R.color.arc_emerald else R.color.arc_amber
+                )
+            )
+            popupBinding.btnLearnStartingBoard.setBackgroundResource(
+                if (state.isTemplateCalibrated) R.drawable.bg_secondary_button else R.drawable.bg_setup_hint_banner
+            )
+
+            val hasCal = state.calibration != null
+            val hasTemplates = state.isTemplateCalibrated
+            if (hasCal && hasTemplates) {
+                popupBinding.tvFirstTimeSetupHint.visibility = View.GONE
+            } else {
+                popupBinding.tvFirstTimeSetupHint.visibility = View.VISIBLE
+                popupBinding.tvFirstTimeSetupHint.text = themedContext.getString(
+                    when {
+                        !hasCal && !hasTemplates -> R.string.popup_setup_hint_both
+                        hasCal && !hasTemplates -> R.string.popup_setup_hint_need_templates
+                        else -> R.string.popup_setup_hint_need_calibration
+                    }
+                )
+            }
         } finally {
             isUpdatingPopupUi = false
         }
@@ -399,6 +423,11 @@ class BubbleViewController(
 
         popupBinding.switchAnalysis.setOnCheckedChangeListener { _, isChecked ->
             if (!isUpdatingPopupUi) {
+                if (isChecked) {
+                    // Close the 260dp popup immediately so it NEVER covers the chessboard
+                    // during first-time Auto-Calibration or Mode 2 immediate scan.
+                    hidePopup()
+                }
                 callbacks.onToggleAnalysis(isChecked)
             }
         }

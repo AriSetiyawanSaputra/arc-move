@@ -127,11 +127,11 @@ object BoardAutoLocator {
         }
 
         // 2. Sweep centered widths in fine 1% steps from 100% down to 80% (plus narrower tablet/
-        //    padded web widths down to 64%) so Chess.com board borders in Firefox align to ±2px.
+        //    padded web widths down to 60%) so Chess.com board borders in Firefox align to ±2px.
         val widthPercents = intArrayOf(
             100, 99, 98, 97, 96, 95, 94, 93, 92, 91, 90,
             89, 88, 87, 86, 85, 84, 83, 82, 81, 80,
-            76, 72, 68, 64
+            76, 72, 68, 64, 60
         )
         for (pct in widthPercents) {
             val sideDs = ((frame.width * pct) / 100f).roundToInt().coerceIn(24, frame.width)
@@ -373,8 +373,11 @@ object BoardAutoLocator {
         val periodicity = (meanLineEdge - meanMidEdge * 0.65f).coerceAtLeast(0f)
 
         // B. Symmetric 8x8 alternating checkerboard polarity across BOTH rows and columns.
-        //    Samples 3 clean interior-edge points per square (top-right, bottom-left, top-mid)
-        //    to avoid Chess.com top-left rank digits (1..8) and center piece silhouettes.
+        //    Samples 3 guaranteed piece-free upper-margin points per square:
+        //      p1 = (0.88, 0.12) far top-right (free of pieces, rank digits, and file letters)
+        //      p2 = (0.88, 0.24) upper-right margin
+        //      p3 = (0.12, 0.24) upper-left margin below rank digit '1'..'8'
+        //    This avoids large Rook/Queen/King bases & crowns on ranks 0 and 7.
         val cellLuma = Array(8) { FloatArray(8) }
         val cellChromaDiff = FloatArray(8)
         val rgb = frame.rgb
@@ -390,12 +393,12 @@ object BoardAutoLocator {
 
             for (c in 0 until 8) {
                 val sqLeft = xStart + c * sq
-                val p1x = (sqLeft + sq * 0.84f).roundToInt().coerceIn(0, w - 1)
-                val p1y = (sqTop + sq * 0.14f).roundToInt().coerceIn(0, h - 1)
-                val p2x = (sqLeft + sq * 0.14f).roundToInt().coerceIn(0, w - 1)
-                val p2y = (sqTop + sq * 0.84f).roundToInt().coerceIn(0, h - 1)
-                val p3x = (sqLeft + sq * 0.50f).roundToInt().coerceIn(0, w - 1)
-                val p3y = (sqTop + sq * 0.10f).roundToInt().coerceIn(0, h - 1)
+                val p1x = (sqLeft + sq * 0.88f).roundToInt().coerceIn(0, w - 1)
+                val p1y = (sqTop + sq * 0.12f).roundToInt().coerceIn(0, h - 1)
+                val p2x = (sqLeft + sq * 0.88f).roundToInt().coerceIn(0, w - 1)
+                val p2y = (sqTop + sq * 0.24f).roundToInt().coerceIn(0, h - 1)
+                val p3x = (sqLeft + sq * 0.12f).roundToInt().coerceIn(0, w - 1)
+                val p3y = (sqTop + sq * 0.24f).roundToInt().coerceIn(0, h - 1)
 
                 val l1 = frame.luma[p1y * w + p1x]
                 val l2 = frame.luma[p2y * w + p2x]
@@ -461,13 +464,14 @@ object BoardAutoLocator {
         }
 
         // Require BOTH top rank (r=0) and bottom rank (r=7) + symmetric columns so the locator
-        // never locks 1 rank too high or too low into Firefox address bars or Chess.com clock bars.
+        // never locks 1 rank too high or too low into Firefox address bars or Chess.com clock bars,
+        // while staying tolerant when the Floating Bubble overlaps 1 edge square.
         val topAligned = max(rowAlts[0] * polarity, cellChromaDiff[0])
         val bottomAligned = max(rowAlts[7] * polarity, cellChromaDiff[7])
         if (topAligned < MIN_EDGE_ROW_CONTRAST ||
             bottomAligned < MIN_EDGE_ROW_CONTRAST ||
-            consistentRowCount < 7 ||
-            consistentColCount < 6
+            consistentRowCount < 6 ||
+            consistentColCount < 5
         ) {
             return 0f
         }

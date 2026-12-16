@@ -112,8 +112,14 @@ class FloatingBubbleService : Service() {
                         }
 
                         ArcMoveStateHolder.setAnalysisEnabled(true)
+                        val isMode2 = ArcMoveStateHolder.currentState.activeMode == AssistMode.ON_DEMAND_CLOCK
                         if (!ArcMoveStateHolder.currentState.isCaptureRunning) {
-                            ScreenCapturePermissionActivity.launch(this@FloatingBubbleService)
+                            ScreenCapturePermissionActivity.launch(
+                                this@FloatingBubbleService,
+                                pendingAction = if (isMode2) ScreenCaptureService.ACTION_SCAN_NOW else null
+                            )
+                        } else if (isMode2) {
+                            ScreenCaptureService.requestScanNow(this@FloatingBubbleService)
                         }
                     } else {
                         ArcMoveStateHolder.setAnalysisEnabled(false)
@@ -168,6 +174,7 @@ class FloatingBubbleService : Service() {
                     val cal = ArcMoveStateHolder.currentState.calibration
                         ?: prefsManager.loadCalibration()?.also { ArcMoveStateHolder.setCalibration(it) }
                     if (cal == null) {
+                        ArcMoveStateHolder.setAnalysisEnabled(true)
                         launchAutoCalibrateFlow()
                         return
                     }
