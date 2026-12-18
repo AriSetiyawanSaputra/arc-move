@@ -45,4 +45,30 @@ class PixelDiffGateTest {
         }
         assertEquals(2, PixelDiffGate.countChangedSquares(before, after, 16f))
     }
+
+    @Test
+    fun `detects Chesscom yellow highlight on light squares cleanly via RGB channel diff`() {
+        val lightSquare = 0xFFEEEED2.toInt()
+        val yellowHighlight = 0xFFF6F669.toInt()
+
+        val before = IntArray(PixelDiffGate.THUMB_DIM * PixelDiffGate.THUMB_DIM) { lightSquare }
+        val after = before.copyOf()
+
+        // Highlight e2 (row 6, col 4) and e4 (row 4, col 4) as Chess.com does after 1. e2-e4
+        for ((sqRow, sqCol) in listOf(6 to 4, 4 to 4)) {
+            val y0 = sqRow * 4
+            val x0 = sqCol * 4
+            for (dy in 0 until 4) {
+                for (dx in 0 until 4) {
+                    after[(y0 + dy) * PixelDiffGate.THUMB_DIM + (x0 + dx)] = yellowHighlight
+                }
+            }
+        }
+
+        // Grayscale luma difference between #EEEED2 (236) and #F6F669 (230) is only ~6,
+        // whereas RGB max-channel difference is 105 (17x stronger!).
+        val maxRgbDiff = PixelDiffGate.computeMaxSquareRgbDiff(before, after)
+        assertTrue("Expected RGB diff >= 90 on yellow-highlighted light square, got $maxRgbDiff", maxRgbDiff >= 90f)
+        assertEquals(2, PixelDiffGate.countChangedRgbSquares(before, after, 16f))
+    }
 }

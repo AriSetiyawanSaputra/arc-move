@@ -369,8 +369,12 @@ class BoardStateTracker(
         }
 
         // True 2-ply (player move + instant opponent reply/premove) ALWAYS vacates at least
-        // one White origin square AND at least one Black origin square.
-        if (whiteOriginEmptied >= 1 && blackOriginEmptied >= 1 && (whiteAppeared >= 1 || blackAppeared >= 1)) {
+        // one White origin square, one Black origin square, AND lands the opponent's piece on a
+        // destination square (`opponentAppeared >= 1`). Requiring `opponentAppeared >= 1` prevents
+        // en passant captures and single-square opponent-piece noise from falsely returning
+        // `BOTH_MOVED` and keeping `activeColor` stuck on the player who just moved.
+        val opponentAppeared = if (activeColor == PlayerSide.WHITE) blackAppeared else whiteAppeared
+        if (whiteOriginEmptied >= 1 && blackOriginEmptied >= 1 && opponentAppeared >= 1) {
             return TransitionKind.BOTH_MOVED
         }
 

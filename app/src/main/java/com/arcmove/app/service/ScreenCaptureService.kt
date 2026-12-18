@@ -110,6 +110,9 @@ class ScreenCaptureService : Service() {
     private var lastAnalyzedFen: String? = null
 
     @Volatile
+    private var lastClearedPlacement: String? = null
+
+    @Volatile
     private var arrowsBaselineReady: Boolean = false
 
     @Volatile
@@ -322,6 +325,7 @@ class ScreenCaptureService : Service() {
         stickyArrows.forceReset()
         arrowsBaselineReady = false
         lastAnalyzedFen = null
+        lastClearedPlacement = null
         ArcMoveStateHolder.setLatestResult(null)
         ArcMoveStateHolder.setOverlayStatus(OverlayStatus.SCANNING)
 
@@ -347,6 +351,7 @@ class ScreenCaptureService : Service() {
         stickyArrows.forceReset()
         arrowsBaselineReady = false
         lastAnalyzedFen = null
+        lastClearedPlacement = null
         // Clear old coordinates immediately so Firefox scroll offsets never linger.
         prefsManager.clearCalibration()
         ArcMoveStateHolder.setCalibration(null)
@@ -376,6 +381,7 @@ class ScreenCaptureService : Service() {
         prePublishDiffGate.reset()
         displayedCleanSnapshotGate.reset()
         lastAnalyzedFen = null
+        lastClearedPlacement = null
         arrowsBaselineReady = false
         arrowsShownAtMs = 0L
         arrowsShownFrameSeq = 0L
@@ -443,6 +449,7 @@ class ScreenCaptureService : Service() {
                         visibleArrowDiffGate.reset()
                         arrowsBaselineReady = false
                         lastAnalyzedFen = null
+                        lastClearedPlacement = null
                         forceClassifyNextFrame = true
                         consecutiveRejectedFrames = 0
                         if (switchedModeOrSide) {
@@ -626,7 +633,9 @@ class ScreenCaptureService : Service() {
         }
 
         val pixelChanged = try {
-            visibleArrowDiffGate.hasSignificantChange(rawBitmap)
+            // Non-mutating RGB check against locked `P0 + arrows` baseline so tap-select / drag
+            // frames NEVER overwrite or corrupt the baseline before a move is confirmed!
+            visibleArrowDiffGate.hasChangedFromBaseline(rawBitmap)
         } finally {
             rawCrops.recycleAll()
         }
@@ -637,19 +646,25 @@ class ScreenCaptureService : Service() {
 
         // Strict 8x8 ROI detected pixel activity — hide arrows ONCE and hold them hidden across
         // confirmation samples (NEVER toggle hide->show->hide->show between frames!).
-        // Supports BOTH normal moves (P0 -> P1 -> P1) AND fast Bullet premoves (P0 -> P1 -> P2):
-        //   1. Clear `latestResult` BEFORE releasing `arrowsTemporarilyHidden = false` (ZERO blink!)
-        //   2. Sync Mode 1's `boardStateTracker` immediately so old arrows NEVER reappear after a move,
-        //      and if opponent already premoved (BOTH_MOVED), trigger instant re-analysis of P2!
+        // CRITICAL: Call `requestFreshFrame()` BEFORE hiding arrows so SurfaceFlinger's immediate
+        // arrow-free frame is NEVER dropped by ScreenCaptureManager's 100ms decode throttle!
+        val displayedPlacementBeforeHide = FenSanityValidator.extractBoardPlacement(
+            stickyArrows.activeResult?.fen
+        )
         var confirmedCleared = false
         var lastConfirmedMatrix: Array<Array<PieceType>>? = null
         var sawPendingDifferent = false
         var cleanPixelMoveStreak = 0
 
         captureMutex.withLock {
-            ArcMoveStateHolder.setArrowsTemporarilyHidden(true)
+            val seqBeforeHide = captureManager.frameSequence
+            captureManager.requestFreshFrame()
+            withContext(Dispatchers.Main.immediate) {
+                ArcMoveStateHolder.setArrowsTemporarilyHidden(true)
+            }
             try {
-                // Give Main thread + SurfaceFlinger enough VSync time to composite an arrow-free frame.
+                // Wait for SurfaceFlinger to deliver the genuinely arrow-free frame after hide.
+                waitForFreshCaptureFrame(seqBeforeHide, ANTI_OCCLUSION_EXTRA_MAX_MS)
                 delay(ANTI_OCCLUSION_POST_HIDE_SETTLE_MS)
 
                 var checkIdx = 0
@@ -657,10 +672,10 @@ class ScreenCaptureService : Service() {
                 while (checkIdx < maxSamples) {
                     if (checkIdx > 0) {
                         delay(STABILIZING_RETRY_INTERVAL_MS)
+                        val seqBefore = captureManager.frameSequence
+                        captureManager.requestFreshFrame()
+                        waitForFreshCaptureFrame(seqBefore, ANTI_OCCLUSION_EXTRA_MAX_MS)
                     }
-                    val seqBefore = captureManager.frameSequence
-                    captureManager.requestFreshFrame()
-                    waitForFreshCaptureFrame(seqBefore, ANTI_OCCLUSION_EXTRA_MAX_MS)
 
                     val cleanCrops = captureManager.captureCrops(
                         boardRect = calibration.boardRect,
@@ -699,9 +714,9 @@ class ScreenCaptureService : Service() {
                         cleanCrops.recycleAll()
                     }
 
-                    // Track persistent >=2-square clean-pixel board change against clean P0 snapshot
-                    // (guarantees arrows clear permanently in 1-minute Bullet even if check glow,
-                    // promotion picker, or fast premove animation causes observedFen == null).
+                    // Track persistent >=2-square RGB clean-pixel board change against clean P0 snapshot
+                    // (guarantees arrows clear permanently even on same-color pawn pushes like e2-e4
+                    // or fast Bullet animations/premoves when observedFen == null).
                     if (changedSquaresVsCleanP0 >= MIN_CLEAN_MOVE_CHANGED_SQUARES) {
                         cleanPixelMoveStreak++
                     } else {
@@ -718,6 +733,7 @@ class ScreenCaptureService : Service() {
                                 TAG,
                                 "Clearing Sticky Arrows (fenConfirmed=${decision is StickyArrowDecision.ClearForConfirmedChange}, cleanSquares=$changedSquaresVsCleanP0)."
                             )
+                            lastClearedPlacement = displayedPlacementBeforeHide
                             stickyArrows.forceReset()
                             arrowsBaselineReady = false
                             visibleArrowDiffGate.reset()
@@ -739,15 +755,13 @@ class ScreenCaptureService : Service() {
                         }
 
                         decision is StickyArrowDecision.KeepSticky -> {
-                            // Fast exit on false alarm (board identical to displayed FEN and <2 clean squares changed);
-                            // otherwise stay hidden through remaining samples so a move NEVER flashes old arrows back!
-                            val displayedPlacement = FenSanityValidator.extractBoardPlacement(
-                                stickyArrows.activeResult?.fen
-                            )
+                            // Only fast-exit when the clean board has ZERO significant square diffs
+                            // against clean P0; if >=1 square changed (e.g. player tapped/dragging a
+                            // piece), stay hidden through remaining samples so arrows NEVER flash back!
                             val observedPlacement = FenSanityValidator.extractBoardPlacement(observedFen)
                             if (observedPlacement != null &&
-                                observedPlacement == displayedPlacement &&
-                                changedSquaresVsCleanP0 < MIN_CLEAN_MOVE_CHANGED_SQUARES &&
+                                observedPlacement == displayedPlacementBeforeHide &&
+                                changedSquaresVsCleanP0 == 0 &&
                                 !sawPendingDifferent
                             ) {
                                 break
@@ -768,6 +782,9 @@ class ScreenCaptureService : Service() {
             } catch (ce: CancellationException) {
                 throw ce
             } finally {
+                if (!confirmedCleared) {
+                    captureManager.requestFreshFrame()
+                }
                 withContext(Dispatchers.Main.immediate) {
                     ArcMoveStateHolder.setArrowsTemporarilyHidden(false)
                 }
@@ -779,7 +796,6 @@ class ScreenCaptureService : Service() {
                 val syncedMatrix = lastConfirmedMatrix!!
                 val opponentSide = if (playerSide == PlayerSide.WHITE) PlayerSide.BLACK else PlayerSide.WHITE
                 val hadPrevBoard = boardStateTracker.currentFen != null
-                lastAnalyzedFen = null
 
                 if (!hadPrevBoard) {
                     // Tracker had no prior board -> player just moved from displayed arrows, so lock to opponent's turn.
@@ -791,11 +807,16 @@ class ScreenCaptureService : Service() {
                 boardStateTracker.onFrame(syncedMatrix)
                 val synced = boardStateTracker.onFrame(syncedMatrix)
                 return when {
-                    synced is BoardUpdateResult.Updated && synced.activeColor == playerSide -> {
-                        // Genuine 2-ply opponent premove (both White & Black origins emptied) -> re-analyze P2!
+                    synced is BoardUpdateResult.Updated &&
+                        synced.activeColor == playerSide &&
+                        FenSanityValidator.extractBoardPlacement(synced.fen) != lastClearedPlacement -> {
+                        // Genuine 2-ply opponent premove to a NEW position P2 -> clear guard & re-analyze P2!
+                        lastAnalyzedFen = null
+                        lastClearedPlacement = null
                         true
                     }
                     synced is BoardUpdateResult.Updated -> {
+                        lastAnalyzedFen = null
                         ArcMoveStateHolder.setOverlayStatus(OverlayStatus.READY)
                         false
                     }
@@ -808,15 +829,16 @@ class ScreenCaptureService : Service() {
                     }
                 }
             }
+            // If cleared via clean RGB pixel diff (`lastConfirmedMatrix == null`), keep `lastAnalyzedFen`
+            // and `lastClearedPlacement` intact so Mode 1 NEVER re-publishes P0 while P1 is settling!
             return false
         }
 
-        // Board appeared unchanged (e.g., user tapped a pawn to select it before tapping destination).
-        // Wait until restored arrows are genuinely composited AND stable across 2 raw frames before
-        // re-locking visibleArrowDiffGate (prevents blink loops!).
-        arrowsBaselineReady = false
-        waitUntilArrowsCompositedAndLockBaseline(calibration)
-
+        // Board genuinely stayed on P0 (e.g., user tapped a piece and cancelled without moving).
+        // Keep the ORIGINAL locked `visibleArrowDiffGate` baseline (`raw(P0 + arrows)`) intact
+        // instead of overwriting it — if the user actually moved while arrows restored, the very
+        // next tick still detects the diff against `raw(P0 + arrows)` and clears immediately!
+        delay(ARROW_RESTORE_SETTLE_MS)
         return false
     }
 
@@ -934,7 +956,12 @@ class ScreenCaptureService : Service() {
             is BoardUpdateResult.Unchanged -> {
                 lastStepWasStabilizing = false
                 consecutiveRejectedFrames = 0
-                if (updateResult.activeColor == effectiveSide && updateResult.fen != lastAnalyzedFen) {
+                val unchangedPlacement = FenSanityValidator.extractBoardPlacement(updateResult.fen)
+                val wasJustCleared = unchangedPlacement != null && unchangedPlacement == lastClearedPlacement
+                if (updateResult.activeColor == effectiveSide &&
+                    updateResult.fen != lastAnalyzedFen &&
+                    !wasJustCleared
+                ) {
                     return analyzeAndPublishMode1WithRetry(updateResult.fen, calibration, effectiveSide)
                 } else if (ArcMoveStateHolder.currentState.overlayStatus != OverlayStatus.READY) {
                     ArcMoveStateHolder.setOverlayStatus(OverlayStatus.READY)
@@ -945,7 +972,13 @@ class ScreenCaptureService : Service() {
             is BoardUpdateResult.Updated -> {
                 lastStepWasStabilizing = false
                 consecutiveRejectedFrames = 0
-                if (updateResult.activeColor == effectiveSide) {
+                val updatedPlacement = FenSanityValidator.extractBoardPlacement(updateResult.fen)
+                if (updatedPlacement != null && updatedPlacement != lastClearedPlacement) {
+                    lastClearedPlacement = null
+                }
+                if (updateResult.activeColor == effectiveSide &&
+                    (updatedPlacement == null || updatedPlacement != lastClearedPlacement)
+                ) {
                     return analyzeAndPublishMode1WithRetry(updateResult.fen, calibration, effectiveSide)
                 } else {
                     lastAnalyzedFen = null
@@ -980,8 +1013,8 @@ class ScreenCaptureService : Service() {
             return true
         }
         return try {
-            // Fast path: if the 8x8 pixels didn't change at all during Stockfish search, board is 100% fresh.
-            if (!prePublishDiffGate.hasSignificantChange(liveBitmap)) {
+            // Fast path: if the 8x8 RGB pixels didn't change at all during Stockfish search, board is 100% fresh.
+            if (!prePublishDiffGate.hasChangedFromBaseline(liveBitmap)) {
                 true
             } else {
                 // Pixels changed during Stockfish search -> classify live board to verify move/premove.
@@ -1077,8 +1110,8 @@ class ScreenCaptureService : Service() {
                 arrowsShownAtMs = SystemClock.elapsedRealtime()
                 arrowsShownFrameSeq = captureManager.frameSequence
                 stickyArrows.onArrowsDisplayed(analysis)
-                ArcMoveStateHolder.setLatestResult(analysis)
                 captureManager.requestFreshFrame()
+                ArcMoveStateHolder.setLatestResult(analysis)
                 return false
             }
         }
@@ -1314,6 +1347,7 @@ class ScreenCaptureService : Service() {
                 arrowsShownFrameSeq = seqBeforeArrows
                 arrowsBaselineReady = false
                 stickyArrows.onArrowsDisplayed(analysis)
+                captureManager.requestFreshFrame()
                 ArcMoveStateHolder.setAnalysisEnabled(true)
                 ArcMoveStateHolder.setLatestResult(analysis)
 
@@ -1536,6 +1570,7 @@ class ScreenCaptureService : Service() {
             stickyArrows.forceReset()
             arrowsBaselineReady = false
             lastAnalyzedFen = null
+            lastClearedPlacement = null
             hasShownTemplateHint = false
             consecutiveRejectedFrames = 0
             ArcMoveStateHolder.setTemplateCalibrated(true)
@@ -1778,14 +1813,15 @@ class ScreenCaptureService : Service() {
                 )
             }
 
-            ArcMoveStateHolder.setArrowsTemporarilyHidden(true)
+            val seqBeforeHide = captureManager.frameSequence
+            captureManager.requestFreshFrame()
+            withContext(Dispatchers.Main.immediate) {
+                ArcMoveStateHolder.setArrowsTemporarilyHidden(true)
+            }
             try {
-                // Wait for Main thread + SurfaceFlinger to finish compositing without arrows,
-                // then force-decode one fresh frame bypassing the 100ms throttle.
+                // Wait for SurfaceFlinger to deliver the arrow-free frame (never dropped by 100ms throttle).
+                waitForFreshCaptureFrame(seqBeforeHide, ANTI_OCCLUSION_EXTRA_MAX_MS)
                 delay(ANTI_OCCLUSION_POST_HIDE_SETTLE_MS)
-                val seqAfterHide = captureManager.frameSequence
-                captureManager.requestFreshFrame()
-                waitForFreshCaptureFrame(seqAfterHide, ANTI_OCCLUSION_EXTRA_MAX_MS)
                 captureManager.captureCrops(
                     boardRect = calibration.boardRect,
                     clockRect = if (includeClock) calibration.clockRect else null,
@@ -1795,7 +1831,10 @@ class ScreenCaptureService : Service() {
             } catch (e: CancellationException) {
                 throw e
             } finally {
-                ArcMoveStateHolder.setArrowsTemporarilyHidden(false)
+                captureManager.requestFreshFrame()
+                withContext(Dispatchers.Main.immediate) {
+                    ArcMoveStateHolder.setArrowsTemporarilyHidden(false)
+                }
             }
         }
     }
@@ -1918,14 +1957,15 @@ class ScreenCaptureService : Service() {
         private const val POST_POPUP_CLOSE_SETTLE_MS = 300L
         private const val POST_PERMISSION_DIALOG_DELAY_MS = 950L
         private const val FIRST_FRAME_WAIT_MAX_MS = 600L
-        private const val ARROW_COMPOSITE_INITIAL_WAIT_MS = 85L
-        private const val ARROW_COMPOSITE_POLL_MS = 45L
-        private const val ARROW_VISIBLE_CONFIRM_DIFF = 10.0f
-        private const val ARROW_BASELINE_MAX_WAIT_MS = 450L
-        private const val PRE_PUBLISH_FRESH_FRAME_MAX_WAIT_MS = 70L
+        private const val ARROW_COMPOSITE_INITIAL_WAIT_MS = 70L
+        private const val ARROW_COMPOSITE_POLL_MS = 35L
+        private const val ARROW_VISIBLE_CONFIRM_DIFF = 12.0f
+        private const val ARROW_BASELINE_MAX_WAIT_MS = 400L
+        private const val ARROW_RESTORE_SETTLE_MS = 130L
+        private const val PRE_PUBLISH_FRESH_FRAME_MAX_WAIT_MS = 110L
         private const val CLEAN_MOVE_SQUARE_DIFF_THRESHOLD = 16.0f
         private const val MIN_CLEAN_MOVE_CHANGED_SQUARES = 2
-        private const val ANTI_OCCLUSION_POST_HIDE_SETTLE_MS = 110L
+        private const val ANTI_OCCLUSION_POST_HIDE_SETTLE_MS = 55L
         private const val ANTI_OCCLUSION_EXTRA_MAX_MS = 180L
         private const val ARROW_WATCH_INTERVAL_MS = 75L
         private const val STABILIZING_RETRY_INTERVAL_MS = 95L

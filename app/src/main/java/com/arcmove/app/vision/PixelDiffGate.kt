@@ -21,16 +21,31 @@ class PixelDiffGate(
     private var baselineThumbnail: IntArray? = null
 
     /**
-     * Captures [boardBitmap] as the fixed reference baseline without signaling a change.
+     * Captures [boardBitmap] as the fixed RGB reference baseline without signaling a change.
      */
     fun setBaseline(boardBitmap: Bitmap) {
         if (boardBitmap.isRecycled || boardBitmap.width <= 0 || boardBitmap.height <= 0) return
-        baselineThumbnail = extractLumaThumbnail(boardBitmap)
+        baselineThumbnail = extractRgbThumbnail(boardBitmap)
+    }
+
+    /**
+     * Non-mutating check against the locked [baselineThumbnail].
+     * Unlike [hasSignificantChange], this NEVER overwrites [baselineThumbnail] when returning `true`,
+     * preventing tap-select / drag frames from corrupting a locked `P0 + arrows` baseline.
+     */
+    fun hasChangedFromBaseline(
+        boardBitmap: Bitmap,
+        squareDiffThreshold: Float = maxSquareDiffThreshold
+    ): Boolean {
+        val baseline = baselineThumbnail ?: return false
+        if (boardBitmap.isRecycled || boardBitmap.width <= 0 || boardBitmap.height <= 0) return false
+        val current = extractRgbThumbnail(boardBitmap)
+        return computeMaxSquareRgbDiff(baseline, current) >= squareDiffThreshold
     }
 
     /**
      * Returns a non-mutating count of how many of the 64 chess squares in [boardBitmap]
-     * differ from the stored baseline by at least [squareDiffThreshold] (0..255 luma scale).
+     * differ from the stored RGB baseline by at least [squareDiffThreshold] (0..255 channel scale).
      * Returns 0 if no baseline is set.
      */
     fun countChangedSquaresFromBaseline(
@@ -39,14 +54,14 @@ class PixelDiffGate(
     ): Int {
         val baseline = baselineThumbnail ?: return 0
         if (boardBitmap.isRecycled || boardBitmap.width <= 0 || boardBitmap.height <= 0) return 0
-        val current = extractLumaThumbnail(boardBitmap)
-        return countChangedSquares(baseline, current, squareDiffThreshold)
+        val current = extractRgbThumbnail(boardBitmap)
+        return countChangedRgbSquares(baseline, current, squareDiffThreshold)
     }
 
     /**
      * Compares [boardBitmap] against the fixed [baselineThumbnail].
      * Returns true on the first frame or when ANY of the 64 squares changes by at least
-     * [maxSquareDiffThreshold] (0..255 luma scale). Updates [baselineThumbnail] ONLY when
+     * [maxSquareDiffThreshold] (0..255 RGB channel scale). Updates [baselineThumbnail] ONLY when
      * returning true.
      */
     fun hasSignificantChange(boardBitmap: Bitmap): Boolean {
@@ -54,14 +69,14 @@ class PixelDiffGate(
             return false
         }
 
-        val current = extractLumaThumbnail(boardBitmap)
+        val current = extractRgbThumbnail(boardBitmap)
         val baseline = baselineThumbnail
         if (baseline == null || baseline.size != current.size) {
             baselineThumbnail = current
             return true
         }
 
-        val maxSquareDiff = computeMaxSquareDiff(baseline, current)
+        val maxSquareDiff = computeMaxSquareRgbDiff(baseline, current)
         if (maxSquareDiff >= maxSquareDiffThreshold) {
             baselineThumbnail = current
             return true
@@ -74,11 +89,12 @@ class PixelDiffGate(
     }
 
     /**
-     * Strict 8x8 inner-ROI extraction: trims a 2% outer border around the board crop so outer
-     * board frames, Chess.com clocks/avatars, and Firefox toolbar edges NEVER leak into the
-     * 8x8 per-square luminance diff.
+     * Strict 8x8 inner-ROI extraction returning 32x32 ARGB pixels (4x4 per chess square).
+     * Preserves full RGB channels so Chess.com's yellow last-move highlight (`#F6F669` vs `#EEEED2`,
+     * Blue diff = 105 vs Luma diff = 6) and same-color 2-square pawn pushes (`e2-e4`) are detected
+     * with ~17x stronger signal than grayscale luminance alone.
      */
-    private fun extractLumaThumbnail(source: Bitmap): IntArray {
+    private fun extractRgbThumbnail(source: Bitmap): IntArray {
         val pixels = IntArray(THUMB_DIM * THUMB_DIM)
         var innerCrop: Bitmap? = null
         var scaled: Bitmap? = null
@@ -102,14 +118,7 @@ class PixelDiffGate(
                 innerCrop!!.recycle()
             }
         }
-
-        return IntArray(pixels.size) { i ->
-            val px = pixels[i]
-            val r = (px ushr 16) and 0xFF
-            val g = (px ushr 8) and 0xFF
-            val b = px and 0xFF
-            (r * 77 + g * 150 + b * 29) ushr 8
-        }
+        return pixels
     }
 
     companion object {
@@ -169,6 +178,80 @@ class PixelDiffGate(
                         val rowOffset = (yStart + dy) * THUMB_DIM + xStart
                         for (dx in 0 until CELL_DIM) {
                             sum += abs(a[rowOffset + dx] - b[rowOffset + dx])
+                        }
+                    }
+                    val squareMean = sum.toFloat() / CELL_PIXELS.toFloat()
+                    if (squareMean >= squareDiffThreshold) {
+                        changed++
+                    }
+                }
+            }
+            return changed
+        }
+
+        /**
+         * Pure Kotlin RGB per-square diff on 32x32 ARGB thumbnails: for each 4x4 square block,
+         * averages `max(|dR|, |dG|, |dB|)` across its 16 pixels and returns the maximum across
+         * all 64 squares. Detects yellow highlights on light squares (`#F6F669` vs `#EEEED2`)
+         * and same-color 2-square pawn moves (`e2-e4`) effortlessly.
+         */
+        fun computeMaxSquareRgbDiff(aArgb: IntArray, bArgb: IntArray): Float {
+            if (aArgb.size != THUMB_DIM * THUMB_DIM || bArgb.size != THUMB_DIM * THUMB_DIM) return 0f
+
+            var maxDiff = 0f
+            for (sqRow in 0 until 8) {
+                val yStart = sqRow * CELL_DIM
+                for (sqCol in 0 until 8) {
+                    val xStart = sqCol * CELL_DIM
+                    var sum = 0
+                    for (dy in 0 until CELL_DIM) {
+                        val rowOffset = (yStart + dy) * THUMB_DIM + xStart
+                        for (dx in 0 until CELL_DIM) {
+                            val pa = aArgb[rowOffset + dx]
+                            val pb = bArgb[rowOffset + dx]
+                            val dr = abs(((pa ushr 16) and 0xFF) - ((pb ushr 16) and 0xFF))
+                            val dg = abs(((pa ushr 8) and 0xFF) - ((pb ushr 8) and 0xFF))
+                            val db = abs((pa and 0xFF) - (pb and 0xFF))
+                            val maxCh = if (dr >= dg && dr >= db) dr else if (dg >= db) dg else db
+                            sum += maxCh
+                        }
+                    }
+                    val squareMean = sum.toFloat() / CELL_PIXELS.toFloat()
+                    if (squareMean > maxDiff) {
+                        maxDiff = squareMean
+                    }
+                }
+            }
+            return maxDiff
+        }
+
+        /**
+         * Pure Kotlin RGB count of how many of the 64 chess squares changed mean max-RGB-channel
+         * difference by at least [squareDiffThreshold] (0..255 scale).
+         */
+        fun countChangedRgbSquares(
+            aArgb: IntArray,
+            bArgb: IntArray,
+            squareDiffThreshold: Float
+        ): Int {
+            if (aArgb.size != THUMB_DIM * THUMB_DIM || bArgb.size != THUMB_DIM * THUMB_DIM) return 0
+
+            var changed = 0
+            for (sqRow in 0 until 8) {
+                val yStart = sqRow * CELL_DIM
+                for (sqCol in 0 until 8) {
+                    val xStart = sqCol * CELL_DIM
+                    var sum = 0
+                    for (dy in 0 until CELL_DIM) {
+                        val rowOffset = (yStart + dy) * THUMB_DIM + xStart
+                        for (dx in 0 until CELL_DIM) {
+                            val pa = aArgb[rowOffset + dx]
+                            val pb = bArgb[rowOffset + dx]
+                            val dr = abs(((pa ushr 16) and 0xFF) - ((pb ushr 16) and 0xFF))
+                            val dg = abs(((pa ushr 8) and 0xFF) - ((pb ushr 8) and 0xFF))
+                            val db = abs((pa and 0xFF) - (pb and 0xFF))
+                            val maxCh = if (dr >= dg && dr >= db) dr else if (dg >= db) dg else db
+                            sum += maxCh
                         }
                     }
                     val squareMean = sum.toFloat() / CELL_PIXELS.toFloat()

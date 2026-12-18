@@ -47,6 +47,8 @@ import com.arcmove.app.model.MoveCandidate
 import com.arcmove.app.model.PlayerSide
 import com.arcmove.app.service.FloatingBubbleService
 import com.arcmove.app.service.ScreenCaptureService
+import com.arcmove.app.util.AppUpdateChecker
+import com.arcmove.app.util.AppVersionInfo
 import com.arcmove.app.util.PermissionHelper
 import com.arcmove.app.util.PrefsManager
 import kotlinx.coroutines.Job
@@ -60,10 +62,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var licenseManager: LicenseManager
     private var analysisJob: Job? = null
     private var licenseCheckJob: Job? = null
+    private var appUpdateCheckJob: Job? = null
     private var isAdvancedExpanded: Boolean = false
     private var isConsoleExpanded: Boolean = false
     private var activeGuideDialog: AlertDialog? = null
     private var activeBlockingDialog: AlertDialog? = null
+    private var activeUpdateDialog: AlertDialog? = null
     private var dismissedAnnouncementText: String? = null
     private var lastVerifiedAtMs: Long = 0L
 
@@ -125,6 +129,7 @@ class MainActivity : AppCompatActivity() {
 
         handleIncomingIntent(intent)
         runLicenseGateCheck(forceOnline = true)
+        runInAppUpdateCheckOnce()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -152,6 +157,9 @@ class MainActivity : AppCompatActivity() {
         activeGuideDialog = null
         activeBlockingDialog?.dismiss()
         activeBlockingDialog = null
+        activeUpdateDialog?.dismiss()
+        activeUpdateDialog = null
+        appUpdateCheckJob?.cancel()
         licenseCheckJob?.cancel()
         analysisJob?.cancel()
         if (::stockfishEngine.isInitialized) {
@@ -325,6 +333,53 @@ class MainActivity : AppCompatActivity() {
     private fun dismissBlockingDialog() {
         activeBlockingDialog?.dismiss()
         activeBlockingDialog = null
+    }
+
+    private fun runInAppUpdateCheckOnce() {
+        if (appUpdateCheckJob != null) return
+        val checker = AppUpdateChecker(baseUrl = BuildConfig.ARCMOVE_API_BASE_URL)
+        appUpdateCheckJob = lifecycleScope.launch {
+            val updateInfo = checker.checkForUpdate(BuildConfig.VERSION_CODE) ?: return@launch
+            if (isFinishing || isDestroyed) return@launch
+            if (activeBlockingDialog?.isShowing == true) return@launch
+            showInAppUpdateDialog(updateInfo)
+        }
+    }
+
+    private fun showInAppUpdateDialog(info: AppVersionInfo) {
+        activeUpdateDialog?.dismiss()
+        val downloadUrl = AppUpdateChecker.resolveDownloadUrl(info.downloadUrl)
+        val openBrowser = {
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(downloadUrl)))
+            } catch (_: Exception) {
+                // Fail silently if no external browser is available.
+            }
+        }
+
+        val builder = AlertDialog.Builder(this)
+            .setTitle(AppUpdateChecker.formatDialogTitle(info.versionName))
+            .setMessage(AppUpdateChecker.buildDialogMessage(info))
+            .setCancelable(!info.isMandatory)
+            .setPositiveButton(getString(R.string.btn_update_now), null)
+
+        if (info.isMandatory) {
+            builder.setNegativeButton(getString(R.string.btn_exit_app)) { _, _ ->
+                finishAffinity()
+            }
+        } else {
+            builder.setNegativeButton(getString(R.string.btn_update_later), null)
+        }
+
+        val dialog = builder.create()
+        activeUpdateDialog = dialog
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
+            openBrowser()
+            if (!info.isMandatory) {
+                dialog.dismiss()
+            }
+        }
     }
 
     private fun confirmSwitchLicense() {

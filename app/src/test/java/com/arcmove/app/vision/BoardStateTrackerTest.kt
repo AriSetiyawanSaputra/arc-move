@@ -310,4 +310,50 @@ class BoardStateTrackerTest {
         assertTrue("Expected 1-square change to be Rejected, got $result", result is BoardUpdateResult.Rejected)
         assertEquals(PlayerSide.BLACK, tracker.activeColor)
     }
+
+    @Test
+    fun `en passant capture and transient opponent occlusion switch turn to opponent instead of BOTH_MOVED`() {
+        // 1. En passant by White (e5xd6): e5 (WP->EMPTY), d5 (BP->EMPTY), d6 (EMPTY->WP).
+        // Both White and Black origins emptied, but ZERO Black pieces appeared -> MUST switch to BLACK!
+        val trackerEp = BoardStateTracker()
+        val beforeEp = Array(8) { Array(8) { PieceType.EMPTY } }
+        beforeEp[0][4] = PieceType.BK
+        beforeEp[7][4] = PieceType.WK
+        beforeEp[3][4] = PieceType.WP // e5
+        beforeEp[3][3] = PieceType.BP // d5
+        trackerEp.syncToBoard(beforeEp, PlayerSide.WHITE)
+
+        val afterEp = copyBoard(beforeEp)
+        afterEp[3][4] = PieceType.EMPTY
+        afterEp[3][3] = PieceType.EMPTY
+        afterEp[2][3] = PieceType.WP // d6
+        val epUpdated = feedTwice(trackerEp, afterEp) as BoardUpdateResult.Updated
+        assertEquals(PlayerSide.BLACK, epUpdated.activeColor)
+
+        // 2. White move (e2->e4) + 1 Black pawn momentarily occluded (a7->EMPTY, zero Black arrival)
+        // -> MUST still switch to BLACK so arrows NEVER reappear after White's move!
+        val trackerNoise = BoardStateTracker()
+        trackerNoise.resetToStartingPosition()
+        val afterMoveWithNoise = copyBoard(BoardStateTracker.startingBoard())
+        afterMoveWithNoise[6][4] = PieceType.EMPTY
+        afterMoveWithNoise[4][4] = PieceType.WP
+        afterMoveWithNoise[1][0] = PieceType.EMPTY
+        val noiseUpdated = feedTwice(trackerNoise, afterMoveWithNoise) as BoardUpdateResult.Updated
+        assertEquals(PlayerSide.BLACK, noiseUpdated.activeColor)
+
+        // 3. Genuine 2-ply instant premove capture (White e2->e4, Black d5xe4) ->
+        // Black piece DID appear on e4 -> MUST keep activeColor == WHITE!
+        val trackerPremove = BoardStateTracker()
+        val beforePremove = copyBoard(BoardStateTracker.startingBoard())
+        beforePremove[1][3] = PieceType.EMPTY
+        beforePremove[3][3] = PieceType.BP // d5
+        trackerPremove.syncToBoard(beforePremove, PlayerSide.WHITE)
+
+        val afterPremoveCapture = copyBoard(beforePremove)
+        afterPremoveCapture[6][4] = PieceType.EMPTY // e2 emptied
+        afterPremoveCapture[3][3] = PieceType.EMPTY // d5 emptied
+        afterPremoveCapture[4][4] = PieceType.BP    // Black captured on e4!
+        val premoveUpdated = feedTwice(trackerPremove, afterPremoveCapture) as BoardUpdateResult.Updated
+        assertEquals(PlayerSide.WHITE, premoveUpdated.activeColor)
+    }
 }
